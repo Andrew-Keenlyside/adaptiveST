@@ -1,0 +1,28 @@
+{
+ "key": "s2146_deep_20um",
+ "um": 20.0,
+ "centre": [
+  384,
+  384,
+  384
+ ],
+ "sigma_mean": 1.326769232749939,
+ "rho_mean": 5.972696304321289,
+ "noise_p5": 0.5186529159545898,
+ "noise_p95": 0.9228665232658386,
+ "rho_median": 5.482723236083984,
+ "rho_p10": 2.9648492336273193,
+ "rho_p90": 9.726521492004395,
+ "sigma_median": 1.2620298862457275,
+ "rho_at_max": 0.0,
+ "seconds": 50,
+ "adaptivest": "0.7.0",
+ "settings": {
+  "precision_deg": 15.0,
+  "truncate": 3.0,
+  "rho_max": 16.0,
+  "noise_window": 128.0,
+  "passes": 2,
+  "sigma_rule": "integrate"
+ }
+}

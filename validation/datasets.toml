@@ -1,0 +1,110 @@
+# Datasets behind the README's real-data numbers, and the voxel cores used.
+#
+# Local paths are never stored here: every script takes the data location on its command line,
+# e.g. `--data s2146_cortex_20um=/path/to/store.ome.zarr`.
+#
+# Per dataset:
+#   label       the README's name for it
+#   voxel_um    voxel size (micrometres)
+#   public      "yes": the array the scripts read can be downloaded as is;
+#               "derived": a public scan exists, but the array read here is a local product made
+#                          from it (resampled, cropped, converted to 8 bit); see `derivation`;
+#               "no": no public source is recorded for the array read here.
+#   source      the public scan (Human Organ Atlas, https://human-organ-atlas.esrf.fr) and its DOI
+#   format      how the scripts read it: "zarr" (an OME-Zarr group, level `array`, or a plain array
+#               when `array` is ""), "tiff-dir" (a folder of 2D TIFF slices, one per z) or "npy"
+#   axes        the stored axis order; the scripts transpose to (z, y, x)
+#   cores       name -> centre (z, y, x) in level-0 voxels of the array as read, after the transpose.
+#
+# Cores are read as a cube of side core + 2 x context around the centre; each script prints the
+# sizes it uses. The README runs used: datasets.py core 128 with the package halo (166) as context;
+# convergence.py core 128 with 192 of context.
+
+[s2146_cortex_20um]
+label = "S-21-46 20 um, cortex (grey/white boundary)"
+voxel_um = 20.0
+public = "derived"
+source = "Human Organ Atlas, donor S-21-46, brain, 19.57um overview (BM18); DOI 10.15151/ESRF-DC-2222698126"
+derivation = """The array read is a 768^3 uint8 crop of a 20 um resampled, brain-masked whole-brain volume made
+locally from the public scan (shape 7375 x 7465 x 7465, zyx). Checked on 8 Dec 2026: crop[z, y, x] =
+whole[2916 + z, 2983 - y, 4333 - x] (y and x reversed). The 20 um whole-brain volume is not public."""
+format = "zarr"
+array = "0"
+axes = "zyx"
+cores = { example = [246, 486, 438] }
+
+[s2146_deep_20um]
+label = "S-21-46 20 um, deep brain"
+voxel_um = 20.0
+public = "derived"
+source = "Human Organ Atlas, donor S-21-46, brain, 19.57um overview (BM18); DOI 10.15151/ESRF-DC-2222698126"
+derivation = """A 768^3 uint8 crop of a locally resampled 20 um volume of the same brain. Where the crop sits
+in the whole brain is not recorded (it is not the box in the atlas test-crop notes; checked 8 Dec 2026)."""
+format = "zarr"
+array = "0"
+axes = "zyx"
+cores = { example = [384, 384, 384] }
+
+[macaque_7um]
+label = "Macaque 7 um, subthalamic region"
+voxel_um = 7.0
+public = "no"
+source = "Macaque brain, 7 um HiP-CT; not public"
+format = "zarr"
+array = "0"
+axes = "zyx"
+cores = { example = [4384, 4064, 3984], convergence = [4384, 4064, 3984] }
+
+[mouse_1p7um]
+label = "Mouse 1.7 um, subthalamic region"
+voxel_um = 1.708
+public = "no"
+source = "Mouse brain, left hemisphere, 1.708 um HiP-CT (preprocessed); not public"
+format = "zarr"
+array = "0"
+axes = "zyx"
+cores = { example = [5440, 3296, 2240], convergence = [5440, 3296, 2240] }
+
+[i74_0p85um]
+label = "I74 0.85 um"
+voxel_um = 0.85
+public = "derived"
+source = "Human Organ Atlas, donor I74, brain, 0.857um VOI-1/2/3 (BM05); DOIs 10.15151/ESRF-DC-2423437070, -2423437054, -2423437062"
+derivation = """The array read is a local uint8 OME-Zarr of one 0.85 um VOI (shape 8479 x 4707 x 4707, zyx).
+Which public VOI it is, and how it was converted, is not recorded with the local copy."""
+format = "zarr"
+array = "0"
+axes = "zyx"
+cores = { example = [5856, 2352, 2312] }
+
+[i74_20um]
+label = "I74 20 um (public overview, uint16)"
+voxel_um = 20.07
+public = "yes"
+source = "Human Organ Atlas, donor I74, brain, 20.07um overview (BM18); DOI 10.15151/ESRF-DC-2423339838"
+download = "https://storage.googleapis.com/ucl-hip-ct-35a68e99feaae8932b1d44da0358940b/I74/brain-left_hemisphere/20.07um_overview_bm18.ome.zarr"
+note = """The public OME-Zarr stores its axes as (x, y, z), shape 7569 x 7569 x 8514; read it with
+axes = "xyz" (the scripts transpose). The README run read a local mirror of the hemisphere's
+bounding box, public voxels z 0-7808, y 2368-5760, x 448-6080, stored (z, y, x); the core centres
+below are in the public frame (local centre + (0, 2368, 448))."""
+format = "zarr"
+array = "0"
+axes = "xyz"
+cores = { convergence = [5088, 4344, 3880] }
+
+[ladaf_23um]
+label = "LADAF-2021-17 23.42 um"
+voxel_um = 23.42
+public = "derived"
+source = "Human Organ Atlas, donor LADAF-2021-17, brain, 23.42um complete-organ (BM18); DOI 10.15151/ESRF-DC-1773964905"
+derivation = """The local copy is an 8-bit sub-volume exported as TIFF slices (3001 x 2000 pixels, 2902
+slices; file names 23.42um_LADAF-2021-17_2600_4599-fullappend-swapyz_xz__UINT8LE_...). Its embedding
+medium is largely clipped at 0 (61% of the voxels of a medium core at (230, 1000, 1800), 7 Dec 2026),
+so a medium noise reference from it is unreliable; the public scan should be used instead."""
+format = "tiff-dir"
+axes = "zyx"
+# The windows of the README's medium / deep grey matter check (21 Nov 2026) were not recorded.
+# medium_candidate: the medium core tried on 7 Dec 2026 (mostly clipped at 0, see above);
+# earlier_example: the LADAF core of the README's five-dataset table before 0.6.1 (not known to be
+# deep grey matter). Neither is the README's window.
+cores = { medium_candidate = [230, 1000, 1800], earlier_example = [1451, 1000, 1500] }

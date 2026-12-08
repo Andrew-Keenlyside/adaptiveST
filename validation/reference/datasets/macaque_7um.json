@@ -1,0 +1,28 @@
+{
+ "key": "macaque_7um",
+ "um": 7.0,
+ "centre": [
+  4384,
+  4064,
+  3984
+ ],
+ "sigma_mean": 1.3746362924575806,
+ "rho_mean": 10.06292724609375,
+ "noise_p5": 0.7918685078620911,
+ "noise_p95": 0.9561302065849304,
+ "rho_median": 10.269320487976074,
+ "rho_p10": 4.238128185272217,
+ "rho_p90": 15.946412086486816,
+ "sigma_median": 1.2052438259124756,
+ "rho_at_max": 0.08421039581298828,
+ "seconds": 56,
+ "adaptivest": "0.7.0",
+ "settings": {
+  "precision_deg": 15.0,
+  "truncate": 3.0,
+  "rho_max": 16.0,
+  "noise_window": 128.0,
+  "passes": 2,
+  "sigma_rule": "integrate"
+ }
+}
