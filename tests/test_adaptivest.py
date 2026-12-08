@@ -54,7 +54,8 @@ def test_halo_is_the_chain_plus_the_noise_pooling():
     assert ast.AdaptiveScales().halo() == 94 + 64 + 8
     assert ast.AdaptiveScales.from_dict(SCALES.as_dict()) == SCALES
     old = {"precision_deg": 15.0, "truncate": 3.0, "k_sigma": [0.5], "k": [[1.0]], "noise_window": 0.0}
-    assert ast.AdaptiveScales.from_dict(old) == ast.AdaptiveScales()
+    # Settings saved before 0.7.0 carry no sigma_rule: they ran, and reload as, 0.6.1's "select".
+    assert ast.AdaptiveScales.from_dict(old) == ast.AdaptiveScales(sigma_rule="select")
 
 
 def test_band_edges_cover_the_window_resolution_to_the_corner():
