@@ -14,7 +14,7 @@ pip install adaptiveST          # CPU
 pip install "adaptiveST[gpu]"   # + CuPy (CUDA 12)
 ```
 
-From a clone: `pip install -e .` (or `-e ".[gpu]"`). Since 0.7.0 the derivative scale is integrated by
+Documentation: <https://andrew-keenlyside.github.io/adaptiveST/>. From a clone: `pip install -e .` (or `-e ".[gpu]"`). Since 0.7.0 the derivative scale is integrated by
 default; 0.6.1 selected it, and `sigma_rule="select"` reproduces that.
 
 ## Quick start
@@ -194,12 +194,22 @@ Lowering `rho_max` or `noise_window` cuts all three.
 
 - **Texture that fills a window is counted as noise** (above), which overstates ρ: by
   about a third in deep grey matter. Odd/even half-reconstructions would give the true
-  local noise.
+  local noise. On regular or densely packed fibre phantoms the estimate reads 0.94–1.00 of
+  the gradient power where the true noise share is 0.53–0.88, so ρ is 1.3–2× the window
+  chosen with the true noise.
+- **Crossings and isotropic texture get large windows.** At a crossing ρ was about 2.7×
+  the window chosen with the true noise in a phantom; texture with no orientation drives ρ
+  to `rho_max`.
 - **Near a volume's faces** the large windows and the noise window see edge replication,
   not tissue, within about the halo. On the GPU, `K` falls towards zero where two faces
   meet. Compute on a larger volume than you need.
 - **The noise draw is isotropic within each band**; axis-dependent noise (CT streaks) is
-  not reproduced.
+  not reproduced. Noise that is stronger along some directions than others also biases the
+  directions themselves: at σ near 0.5 they turn toward the direction where the noise is
+  weakest, and a larger ρ does not remove this. In a phantom whose noise had no power
+  along one axis, fibres across that axis read along it (median error 73° at ρ 2, 89° at
+  ρ 16); whitening the noise first brought the error to 0.4–8°. Check for an orientation
+  preference that weakens as σ grows.
 - **Chunking changes the result slightly:** the noise is drawn by position in the volume,
   so tiles add the same noise to the same voxels, but each tile's noise windows are cut at
   its faces.
@@ -242,6 +252,25 @@ the edge's contrast (direction 6° away, median).
 ## Tests
 
 ```bash
-pytest -q             # CPU
-pytest -q -m gpu      # CuPy against NumPy
+pip install -e ".[test]"
+pytest -q -m "not gpu"   # CPU; these run on every pull request
+pytest -q -m gpu         # CuPy against NumPy (needs a CUDA device)
 ```
+
+The README's figures and numbers can be reproduced with the scripts in [`validation/`](validation/);
+[`examples/phantom_quickstart.py`](examples/phantom_quickstart.py) runs on a laptop CPU in a few minutes
+without downloads.
+
+## Contributing and support
+
+Questions, bug reports and feature requests: [open an issue](https://github.com/Andrew-Keenlyside/adaptiveST/issues).
+Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) and the
+[code of conduct](CODE_OF_CONDUCT.md). Changes between versions are in [CHANGELOG.md](CHANGELOG.md).
+
+## Citation
+
+If you use adaptiveST, please cite it using the metadata in [CITATION.cff](CITATION.cff)
+(GitHub's "Cite this repository" button gives BibTeX and APA).
+
+Authors: Andrew Keenlyside and Isabella Hezhao (equal contribution), Eric Wanjau, Claire Walsh
+(University College London).
