@@ -137,8 +137,8 @@ further scale pass moves the directions (see [Convergence of the passes](#conver
 
 *Parallel cylinders of diameter d separated by gaps of d (period 2d), contrast 1, in white
 noise. **a–d** the phantoms (shown along the image axes; in the runs the fibre direction and
-lattice rotation are random): across and along the fibres at d 4, across at d 6, and d 6
-with noise s.d. 0.94. **e–l** 12 diameters × 12 noise levels × 6 replicates, each with
+lattice rotation are random): across and along the fibres at d 4, across at d 8, and d 4
+with noise s.d. 0.58. **e–l** 12 diameters × 12 noise levels × 6 replicates, each with
 its own fibre direction, lattice rotation, phase and noise draw; the median over each 32³
 core, geometric mean over replicates and 95% CI. e–h against diameter, i–l against noise.
 **e,i** σ; **f,j** ρ; **g,k** direction error; **h,l** estimated / true noise share.
