@@ -3,12 +3,22 @@
 - **Texture that fills a window is counted as noise** (see
   [The local noise and K](method.md#the-local-noise-and-k)), which overstates ρ: by about
   a third in deep grey matter. A regular fibre array is counted as noise entirely.
-  Odd/even half-reconstructions would give the true local noise.
+  Odd/even half-reconstructions would give the true local noise. On regular or densely
+  packed fibre phantoms the estimate reads 0.94–1.00 of the gradient power where the true
+  noise share is 0.53–0.88, so ρ is 1.3–2× the window chosen with the true noise.
+- **Crossings and isotropic texture get large windows.** At a crossing ρ was about 2.7×
+  the window chosen with the true noise in a phantom; texture with no orientation drives ρ
+  to `rho_max`.
 - **Near a volume's faces** the large windows and the noise window see edge replication,
   not tissue, within about the halo. On the GPU, `K` falls towards zero where two faces
   meet. Compute on a larger volume than you need.
 - **The noise draw is isotropic within each band**; axis-dependent noise (CT streaks) is
-  not reproduced.
+  not reproduced. Noise that is stronger along some directions than others also biases the
+  directions themselves: at σ near 0.5 they turn toward the direction where the noise is
+  weakest, and a larger ρ does not remove this. In a phantom whose noise had no power
+  along one axis, fibres across that axis read along it (median error 73° at ρ 2, 89° at
+  ρ 16); whitening the noise first brought the error to 0.4–8°. Check for an orientation
+  preference that weakens as σ grows.
 - **Chunking changes the result slightly:** the noise is drawn by position in the volume,
   so tiles add the same noise to the same voxels, but each tile's noise windows are cut at
   its faces.

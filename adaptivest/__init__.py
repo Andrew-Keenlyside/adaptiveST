@@ -18,9 +18,9 @@ from .adaptive import (
     adaptive_structure_tensor,
     auto_chunk,
     blend_halo,
-    scale_window_at,
     rho_grid,
     scale_maps_chunk,
+    scale_window_at,
     sigma_grid,
     tensor_from_scales,
 )
