@@ -33,6 +33,11 @@ grid ``s``.
   ``sigma(x)`` is the R-weighted geometric mean of ``s``. A choice between two
   peaks of ``R`` flips where they trade places, which drew sharp edges in the
   sigma map inside textured tissue; a weighted sum moves continuously.
+  With ``scale_window`` above 0 (off by default) each scale has its own window,
+  ``sqrt(rho(x)^2 + (scale_window * s)^2)`` (or, ``scale_window_rule="larger"``, the larger of the
+  two terms): a derivative scale is never averaged over less than that multiple of itself, so a
+  window holds the structure it reads (``rho(x)`` alone is the noise test's window and can be
+  smaller than the coarse scales that carry the weight).
 - ``sigma_rule="select"`` (0.6.1): ``sigma(x)`` is where ``R`` first stops
   rising over ``s``: its first peak, or its first shoulder (a positive local
   minimum of the slope in ``log s``); the flattest slope where there is
@@ -70,6 +75,8 @@ V_SMOOTH = 2.0
 RHO_SMOOTH = 2.0
 #: How the derivative scale enters the tensor (:attr:`AdaptiveScales.sigma_rule`).
 SIGMA_RULES = ("integrate", "select")
+#: How rho(x) and a derivative scale combine into that scale's window (:attr:`AdaptiveScales.scale_window_rule`).
+SCALE_WINDOW_RULES = ("squares", "larger")
 #: E[theta^2] of a random axis against a fixed one: no prediction is worse.
 V_RANDOM = math.pi - 2.0
 #: Default target angular precision (degrees).
@@ -128,6 +135,19 @@ class AdaptiveScales:
     #: the second rho. "select" (0.6.1): sigma(x) is R's first peak or shoulder and the tensor is blended
     #: at the neighbouring grid sigma only.
     sigma_rule: str = "integrate"
+    #: The smallest window a derivative scale is averaged over, as a multiple of that scale. With a
+    #: value above 0, derivative scale ``s`` has its own window (at most ``rho_max``), built from
+    #: ``rho(x)`` and ``scale_window * s`` as :attr:`scale_window_rule` says, both in the integrated
+    #: tensor and in the windowed energies sigma is read from. ``rho(x)`` itself, the window the
+    #: noise test asks for, is found as before. 0 (the default): every scale is averaged over
+    #: ``rho(x)``. Needs ``sigma_rule="integrate"``.
+    scale_window: float = 0.0
+    #: How the window of scale ``s`` is built when ``scale_window`` is above 0. "squares" (the
+    #: default): ``sqrt(rho(x)^2 + (scale_window * s)^2)``, a Gaussian of width rho(x) followed by one
+    #: of width ``scale_window * s``; the window never falls below ``scale_window * s`` and keeps
+    #: rho(x)'s own variation everywhere. "larger": the larger of ``rho(x)`` and ``scale_window * s``;
+    #: where the scale's term wins, rho(x) no longer affects the window.
+    scale_window_rule: str = "squares"
 
     def __post_init__(self):
         if self.passes not in (1, 2):
@@ -136,6 +156,12 @@ class AdaptiveScales:
             raise ValueError(f"stride must be 1, 2 or 4, got {self.stride!r}")
         if self.sigma_rule not in SIGMA_RULES:
             raise ValueError(f"sigma_rule must be one of {SIGMA_RULES}, got {self.sigma_rule!r}")
+        if not float(self.scale_window) >= 0.0:
+            raise ValueError(f"scale_window must be 0 or more, got {self.scale_window!r}")
+        if self.scale_window > 0.0 and self.sigma_rule != "integrate":
+            raise ValueError('scale_window needs sigma_rule="integrate"')
+        if self.scale_window_rule not in SCALE_WINDOW_RULES:
+            raise ValueError(f"scale_window_rule must be one of {SCALE_WINDOW_RULES}, got {self.scale_window_rule!r}")
 
     @property
     def rho_grid(self) -> tuple:
@@ -165,6 +191,9 @@ class AdaptiveScales:
             del d["stride"]  # the default leaves the settings (and their hashes) as they were
         if d["sigma_rule"] == "select":
             del d["sigma_rule"]  # 0.6.1's rule: its settings (and their hashes) as they were
+        if not d["scale_window"]:
+            del d["scale_window"]  # the default leaves the settings (and their hashes) as they were
+            del d["scale_window_rule"]  # no window of its own: the rule changes nothing
         return d
 
     @classmethod
@@ -180,6 +209,8 @@ class AdaptiveScales:
             stride=int(d.get("stride", 1)),
             # Settings saved before 0.7.0 carry no rule: they ran (and reproduce with) "select".
             sigma_rule=str(d.get("sigma_rule", "select")),
+            scale_window=float(d.get("scale_window") or 0.0),
+            scale_window_rule=str(d.get("scale_window_rule", "squares")),
         )
 
 
@@ -300,6 +331,40 @@ def _log_weights(x, grid, xp):
             if bool(w.any()):
                 out[j] = out[j] + w if j in out else w
     return out
+
+
+def _scale_weights(rho, s, scales, xp, base=None):
+    """Weights over the rho grid of the window derivative scale *s* is averaged over at each voxel:
+    ``rho`` itself, or with ``scales.scale_window`` the window :attr:`AdaptiveScales.scale_window_rule`
+    builds from ``rho`` and ``scale_window * s`` (the grid's ends clamp it).
+
+    *base*, the weights of *rho* alone, is returned where the scale's own window is rho everywhere
+    (so the common weights are computed once). A NaN rho stays NaN.
+    """
+    grid = scales.rho_grid
+    lo = min(float(scales.scale_window) * float(s), max(grid))
+    if lo <= 0.0 or (scales.scale_window_rule == "larger" and lo <= min(grid)):
+        return _log_weights(rho, grid, xp) if base is None else base
+    if scales.scale_window_rule == "larger":
+        win = xp.maximum(rho, rho.dtype.type(lo))
+    else:
+        win = xp.sqrt(rho * rho + rho.dtype.type(lo * lo))
+    return _log_weights(win, grid, xp)
+
+
+def scale_window_at(rho, sigma, scales: "AdaptiveScales"):
+    """The window (voxels) a derivative scale equal to *sigma* is averaged over where the noise window
+    is *rho*: ``sqrt(rho^2 + (scale_window * sigma)^2)`` or the larger of ``rho`` and ``scale_window *
+    sigma`` (:attr:`AdaptiveScales.scale_window_rule`), at most ``rho_max``; *rho* when ``scale_window``
+    is 0. Arrays or numbers; one number per voxel for what is otherwise a window per scale."""
+    f = float(scales.scale_window)
+    if f <= 0.0:
+        return rho
+    if scales.scale_window_rule == "larger":
+        win = np.maximum(rho, f * sigma)
+    else:
+        win = np.sqrt(np.square(rho) + np.square(f * sigma))
+    return np.minimum(win, float(scales.rho_max))
 
 
 def smallest_eigvec(S, l3, xp):
@@ -703,14 +768,17 @@ def sigma_integrated(block, rho, scales: AdaptiveScales, gaussian_filter, xp, *,
 
     The tensor itself is integrated over every grid sigma (:func:`tensor_from_scales`); this mean is the
     scale the second rho is measured at and the ``sigma`` map. Every scale is read, so *early_stop* and
-    *focus* (kept for the call signature of :func:`sigma_map`) change nothing.
+    *focus* (kept for the call signature of :func:`sigma_map`) change nothing. With
+    ``scales.scale_window`` each scale's energy is averaged over that scale's own window
+    (:attr:`AdaptiveScales.scale_window_rule`).
     """
     t = scales.truncate
     grid = scales.sigma_grid
-    wr = _log_weights(rho, scales.rho_grid, xp)
+    wr0 = _log_weights(rho, scales.rho_grid, xp)
     fused = _fused(xp)
     num = den = None
     for s in grid:
+        wr = _scale_weights(rho, s, scales, xp, wr0)  # this scale's own window (scale_window)
         gz, gy, gx = _gradients(block, s, t, gaussian_filter, xp, support)
         if fused:
             E = _ew("energy")(gz, gy, gx, np.float32(s * s))
@@ -977,18 +1045,24 @@ def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, 
     """``sigma_rule="integrate"``: ``sum_s s^2 S(s, rho(x)) / sum_s s^2 tr S(s, rho(x))`` over every grid
     sigma, each ``S`` blended between the neighbouring grid rho. A scale's share of the result is its share
     of the windowed Lindeberg response ``R(s) = s^2 tr S(s, rho)``, and its direction enters trace-
-    normalised. *sigma* is not used except that a NaN there, as in rho, gives a zero tensor."""
+    normalised. *sigma* is not used except that a NaN there, as in rho, gives a zero tensor. With
+    ``scales.scale_window`` scale ``s`` has its own window (:attr:`AdaptiveScales.scale_window_rule`)."""
     t = scales.truncate
     rho = _at_least_f32(xp.asarray(rho), xp)
     ok = xp.isfinite(rho) & xp.isfinite(_at_least_f32(xp.asarray(sigma), xp))
-    wr = _log_weights(xp.where(ok, rho, xp.nan), scales.rho_grid, xp)
-    pairs = [(k, w) for k, w in wr.items() if bool(w.any())]
+    rho = xp.where(ok, rho, xp.nan)
+    wr0 = _log_weights(rho, scales.rho_grid, xp)
     core = tuple(s.stop - s.start for s in inner)
     acc = xp.zeros((6,) + core, dtype=xp.float32)
     tot = xp.zeros(core, dtype=xp.float32)
-    if pairs:
-        reach = max(_radius(scales.rho_grid[k], t) for k, _ in pairs)
+    if bool(ok.any()):
         for s in scales.sigma_grid:
+            # This scale's own window: rho(x), or with scale_window the window scale_window_rule builds.
+            wr = _scale_weights(rho, s, scales, xp, wr0)
+            pairs = [(k, w) for k, w in wr.items() if bool(w.any())]
+            if not pairs:
+                continue
+            reach = max(_radius(scales.rho_grid[k], t) for k, _ in pairs)
             crop = _grow(_grow(inner, reach, shape), _radius(s, t), shape)
             sup = None if support is None else support[crop]
             grads = _gradients(block[crop], s, t, gaussian_filter, xp, sup)

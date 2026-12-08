@@ -99,6 +99,69 @@ def test_local_noise_follows_a_step_in_the_noise():
     assert 2.5 < hi / lo < 6.0  # variance ratio 4
 
 
+def test_scale_window_is_off_by_default_and_round_trips():
+    assert ast.AdaptiveScales().scale_window == 0.0 and "scale_window" not in ast.AdaptiveScales().as_dict()
+    sw = ast.AdaptiveScales(**{**SCALES.as_dict(), "scale_window": float(np.sqrt(2)), "scale_window_rule": "larger"})
+    assert ast.AdaptiveScales.from_dict(sw.as_dict()) == sw and sw.halo() == SCALES.halo()
+    sq = ast.AdaptiveScales(**{**SCALES.as_dict(), "scale_window": 1.0})
+    assert sq.scale_window_rule == "squares" and ast.AdaptiveScales.from_dict(sq.as_dict()) == sq
+    assert "scale_window_rule" not in SCALES.as_dict()
+    with pytest.raises(ValueError):
+        ast.AdaptiveScales(scale_window=1.0, scale_window_rule="sum")
+    with pytest.raises(ValueError):
+        ast.AdaptiveScales(sigma_rule="select", scale_window=1.0)
+    with pytest.raises(ValueError):
+        ast.AdaptiveScales(scale_window=-1.0)
+    rho, sig = np.array([2.0, 2.0, 3.0]), np.array([1.0, 2.5, 20.0])
+    np.testing.assert_allclose(ast.scale_window_at(rho, sig, sw), [2.0, 2.5 * np.sqrt(2), 4.0])  # capped at rho_max 4
+    assert ast.scale_window_at(rho, sig, SCALES) is rho
+    np.testing.assert_allclose(ast.scale_window_at(rho, sig, sq), [np.sqrt(5.0), np.sqrt(4.0 + 6.25), 4.0])
+
+
+def test_scale_window_gives_each_scale_its_own_window():
+    """Scale s is averaged over the larger of rho and scale_window * s: the tensor a plain sum gives."""
+    sw = ast.AdaptiveScales(
+        **{**SCALES.as_dict(), "scale_window": float(np.sqrt(2)), "scale_window_rule": "larger", "passes": 1}
+    )
+    vol = _tubes(24, noise=0.2)
+    rho = np.full(vol.shape, 2.0, np.float32)
+    T = ast.tensor_from_scales(vol, rho, rho, sw, gaussian_filter=gaussian_filter, tensor_dtype=np.float32, xp=np)
+    acc, tot = np.zeros((6,) + vol.shape, np.float32), np.zeros(vol.shape, np.float32)
+    for s in sw.sigma_grid:
+        S = ast.structure_tensor(vol, sigma=s, rho=min(max(2.0, np.sqrt(2) * s), sw.rho_max), truncate=sw.truncate, gpu=False)
+        acc += (s * s) * S
+        tot += (s * s) * (S[0] + S[1] + S[2])
+    np.testing.assert_allclose(T, acc / tot, rtol=2e-4, atol=1e-6)
+    # off: every scale over rho, a different tensor; on: sigma is read from the same per-scale windows
+    off = ast.AdaptiveScales(**{**SCALES.as_dict(), "passes": 1})
+    T0 = ast.tensor_from_scales(vol, rho, rho, off, gaussian_filter=gaussian_filter, tensor_dtype=np.float32, xp=np)
+    assert not np.allclose(T, T0, rtol=1e-3)
+    a = ad.sigma_integrated(vol, rho, off, gaussian_filter, np)
+    b = ad.sigma_integrated(vol, rho, sw, gaussian_filter, np)
+    assert a.shape == b.shape == vol.shape and not np.allclose(a, b, rtol=1e-3)
+    S, maps = ast.adaptive_structure_tensor(vol, sw, chunk=None, return_maps=True, gpu=False)
+    assert np.isfinite(S).all() and np.isfinite(maps["sigma"]).all()
+
+
+def test_scale_window_squares_adds_the_scale_to_rho_in_quadrature():
+    """rho 2 and scale 2 at scale_window 1: a window of sqrt(8), exactly a grid rho of the test settings."""
+    sq = ast.AdaptiveScales(**{**SCALES.as_dict(), "scale_window": 1.0, "passes": 1})
+    assert sq.scale_window_rule == "squares" and np.isclose(np.sqrt(8.0), sq.rho_grid[2])
+    vol = _tubes(24, noise=0.2)
+    rho = np.full(vol.shape, 2.0, np.float32)
+    w = ad._scale_weights(rho, 2.0, sq, np)
+    assert set(w) == {2} and np.allclose(w[2], 1.0)
+    # every scale's window exceeds rho, and never the grid's top
+    for s in sq.sigma_grid:
+        win = ast.scale_window_at(2.0, s, sq)
+        assert 2.0 < win <= sq.rho_max
+    S, maps = ast.adaptive_structure_tensor(vol, sq, chunk=None, return_maps=True, gpu=False)
+    off = ast.AdaptiveScales(**{**SCALES.as_dict(), "passes": 1})
+    S0, maps0 = ast.adaptive_structure_tensor(vol, off, chunk=None, return_maps=True, gpu=False)
+    assert np.isfinite(S).all() and not np.allclose(S, S0, rtol=1e-3)
+    np.testing.assert_allclose(maps["rho"], maps0["rho"], rtol=1e-6)  # one pass: the noise test's rho is untouched
+
+
 def test_white_noise_depends_only_on_the_position_in_the_volume():
     a = ln.white_noise((5, -3, 40), (40, 40, 40))
     b = ln.white_noise((0, -32, 32), (64, 96, 64))

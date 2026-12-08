@@ -96,6 +96,8 @@ entirely.
 | `chunk` | `"auto"` | tile side; `"auto"` takes the largest padded tile that fits free memory |
 | `truncate` | 3 | Gaussian kernel radius in s.d. |
 | `sigma_rule` | `"integrate"` | `"select"`: 0.6.1's first peak of R and a tensor at that σ; settings saved by 0.6.1 load as `"select"` |
+| `scale_window` | `0` | above 0: each derivative scale s gets its own window, at most `rho_max`, so no scale is averaged over a window smaller than `scale_window` × s. ρ(x) is still the noise test's window. Needs `sigma_rule="integrate"` |
+| `scale_window_rule` | `"squares"` | how that window is built: `"squares"`, √(ρ(x)² + (`scale_window` × s)²), keeps ρ(x)'s variation everywhere; `"larger"`, the larger of ρ(x) and `scale_window` × s |
 
 **Choosing θ from a tracker's tolerance.** A tracker that rejects links more than α
 apart wrongly rejects a correct link with probability about `exp(−α²/2θ²)`, so
@@ -214,7 +216,7 @@ Lowering `rho_max` or `noise_window` cuts all three.
 | Function | |
 |---|---|
 | `structure_tensor(volume, sigma, rho, *, truncate=3, gpu=None)` | fixed-scale tensor, (6, Z, Y, X) |
-| `AdaptiveScales(precision_deg=15, truncate=3, rho_max=16, noise_window=128, passes=2, stride=1, sigma_rule="integrate")` | the settings; `passes=1` stops after the first ρ and its σ (about 5x faster, less accurate); `stride=2` or `4` evaluates the larger windows on a lattice and interpolates (about 1.4x faster, maps within 0.01 in log ρ) |
+| `AdaptiveScales(precision_deg=15, truncate=3, rho_max=16, noise_window=128, passes=2, stride=1, sigma_rule="integrate", scale_window=0, scale_window_rule="squares")` | the settings; `passes=1` stops after the first ρ and its σ (about 5x faster, less accurate); `stride=2` or `4` evaluates the larger windows on a lattice and interpolates (about 1.4x faster, maps within 0.01 in log ρ) |
 | `adaptive_structure_tensor(volume, scales=None, *, mask=None, threshold=None, chunk="auto", gpu=None, return_maps=False)` | per-voxel-scale tensor |
 | `scale_maps(volume, scales=None, *, mask=None, threshold=None, chunk="auto", gpu=None)` | `{"sigma", "rho", "noise"}` maps only |
 | `scale_maps_chunk(volume, origin, size, scales=None, *, gpu=None)` | one chunk's maps, read with `scales.halo()` of context |
