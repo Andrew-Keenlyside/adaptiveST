@@ -104,19 +104,51 @@ def log_grid(lo: float, hi: float, ratio: float = SQRT2) -> tuple:
 
 
 def rho_grid(rho_max: float) -> tuple:
+    """The integration scales the rho search tries (voxels): :data:`RHO_MIN` to *rho_max*, log-spaced.
+
+    Parameters
+    ----------
+    rho_max : float
+        The largest window (voxels), :attr:`AdaptiveScales.rho_max`.
+
+    Returns
+    -------
+    tuple of float
+        The grid, both ends included, at steps of a ratio of at most sqrt(2).
+    """
     return log_grid(RHO_MIN, rho_max)
 
 
 def sigma_grid(rho_max: float) -> tuple:
+    """The derivative scales (voxels): :data:`SIGMA0` to ``rho_max / sqrt(2)``, log-spaced.
+
+    Parameters
+    ----------
+    rho_max : float
+        The largest window (voxels), :attr:`AdaptiveScales.rho_max`.
+
+    Returns
+    -------
+    tuple of float
+        The grid, both ends included, at steps of a ratio of at most sqrt(2).
+    """
     return log_grid(SIGMA0, max(SIGMA0, float(rho_max) / SQRT2))
 
 
 @dataclass(frozen=True)
 class AdaptiveScales:
-    """The per-run settings: the precision target, the Gaussian truncation, the grids' top and the noise window."""
+    """The per-run settings: the precision target, the Gaussian truncation, the grids' top and the noise window.
 
+    A frozen dataclass: give any of the attributes below as keyword arguments, e.g.
+    ``AdaptiveScales(precision_deg=10, rho_max=16)``; an invalid value raises ValueError.
+    :meth:`as_dict` and :meth:`from_dict` save and restore the settings.
+    """
+
+    #: Target angular s.d. (degrees) of each direction under the image's noise; smaller gives larger windows.
     precision_deg: float = PRECISION_DEG
+    #: Gaussian kernel radius in s.d.
     truncate: float = 3.0
+    #: Largest window (voxels); also sets sigma's range, the halo and much of the cost.
     rho_max: float = RHO_MAX
     #: Width (voxels) of the window the noise and ``K`` are measured in at each voxel.
     noise_window: float = NOISE_WINDOW
@@ -165,10 +197,12 @@ class AdaptiveScales:
 
     @property
     def rho_grid(self) -> tuple:
+        """The integration scales searched (voxels): :func:`rho_grid` at :attr:`rho_max`."""
         return rho_grid(self.rho_max)
 
     @property
     def sigma_grid(self) -> tuple:
+        """The derivative scales (voxels): :func:`sigma_grid` at :attr:`rho_max`."""
         return sigma_grid(self.rho_max)
 
     def halo(self) -> int:
@@ -186,6 +220,11 @@ class AdaptiveScales:
         return sig, (self.halo() - _radius(sig, self.truncate)) / float(self.truncate)
 
     def as_dict(self) -> dict:
+        """The settings as a plain dict (for JSON or a hash), read back by :meth:`from_dict`.
+
+        ``stride`` at 1, ``scale_window`` at 0 (with its rule) and ``sigma_rule="select"`` are left
+        out, so settings that earlier versions could save give the same dict as they did then.
+        """
         d = asdict(self)
         if d["stride"] == 1:
             del d["stride"]  # the default leaves the settings (and their hashes) as they were
@@ -198,6 +237,20 @@ class AdaptiveScales:
 
     @classmethod
     def from_dict(cls, d: dict | AdaptiveScales | None) -> AdaptiveScales | None:
+        """Settings from a dict of :meth:`as_dict`; an :class:`AdaptiveScales` or None comes back as it is.
+
+        A missing key takes its default, except ``sigma_rule``: settings saved before 0.7.0 carry no
+        rule, ran with "select", and load as "select".
+
+        Parameters
+        ----------
+        d : dict, AdaptiveScales or None
+            The saved settings.
+
+        Returns
+        -------
+        AdaptiveScales or None
+        """
         if d is None or isinstance(d, AdaptiveScales):
             return d
         return cls(
@@ -356,7 +409,22 @@ def scale_window_at(rho, sigma, scales: "AdaptiveScales"):
     """The window (voxels) a derivative scale equal to *sigma* is averaged over where the noise window
     is *rho*: ``sqrt(rho^2 + (scale_window * sigma)^2)`` or the larger of ``rho`` and ``scale_window *
     sigma`` (:attr:`AdaptiveScales.scale_window_rule`), at most ``rho_max``; *rho* when ``scale_window``
-    is 0. Arrays or numbers; one number per voxel for what is otherwise a window per scale."""
+    is 0. Arrays or numbers; one number per voxel for what is otherwise a window per scale.
+
+    Parameters
+    ----------
+    rho : float or array_like
+        The noise test's window rho(x) (voxels).
+    sigma : float or array_like
+        The derivative scale (voxels).
+    scales : AdaptiveScales
+        The settings: ``scale_window``, ``scale_window_rule`` and ``rho_max``.
+
+    Returns
+    -------
+    float or numpy.ndarray
+        The window (voxels).
+    """
     f = float(scales.scale_window)
     if f <= 0.0:
         return rho
@@ -1036,7 +1104,18 @@ def _at_least_f32(a, xp):
 
 def blend_halo(scales: AdaptiveScales) -> int:
     """Voxels of context :func:`tensor_from_scales` reads: the largest grid sigma's gradients over the
-    largest grid rho's window (the scale search is not redone, so far less than :meth:`AdaptiveScales.halo`)."""
+    largest grid rho's window (the scale search is not redone, so far less than :meth:`AdaptiveScales.halo`).
+
+    Parameters
+    ----------
+    scales : AdaptiveScales
+        The settings.
+
+    Returns
+    -------
+    int
+        The margin (voxels) :func:`tensor_from_scales` needs on every side: 82 at the defaults.
+    """
     t = scales.truncate
     return _radius(max(scales.sigma_grid), t) + _radius(max(scales.rho_grid), t)
 
@@ -1100,7 +1179,7 @@ def tensor_from_scales(
     margin: int = 0,
     support=None,
 ):
-    """``S`` (6, *block.shape) at *tensor_dtype* from given scale maps: the blend step alone.
+    """``S`` ``(6, *block.shape)`` at *tensor_dtype* from given scale maps: the blend step alone.
 
     *sigma* and *rho* (voxels) cover *block* without *margin* on every side;
     the tensor is computed there (zero in the margin). Under
@@ -1109,7 +1188,41 @@ def tensor_from_scales(
     trace-normalised tensors at the neighbouring grid ``(sigma, rho)``
     bilinearly in ``(log sigma, log rho)``. A NaN scale gives a zero tensor.
     *margin* of at least :func:`blend_halo` gives the same tensor as a whole
-    volume would. *support* is as for :func:`adaptive_tensor_block`.
+    volume would.
+
+    Parameters
+    ----------
+    block : array
+        The image, indexed (z, y, x): the maps' region plus *margin* voxels on every side
+        (a numpy or a cupy array).
+    sigma, rho : array_like
+        The scale maps (voxels), as from :func:`scale_maps_chunk`; *block*'s shape without
+        *margin* on every side. Stored maps may be float16.
+    scales : AdaptiveScales
+        The settings the maps were computed with.
+    gaussian_filter : callable
+        ``scipy.ndimage.gaussian_filter`` for a numpy *block*, ``cupyx.scipy.ndimage.gaussian_filter``
+        for a cupy one.
+    tensor_dtype : dtype
+        The returned tensor's dtype, e.g. ``numpy.float32``.
+    xp : module, optional
+        ``numpy`` or ``cupy``; by default the module of *block*.
+    margin : int
+        Voxels of context on every side of *block*.
+    support : array, optional
+        0/1 of *block*'s shape: every gradient and every average sees only the supported
+        voxels (a mask, as in :func:`adaptive_structure_tensor`).
+
+    Returns
+    -------
+    array
+        ``(6, *block.shape)`` at *tensor_dtype*, an *xp* array in the order of
+        :data:`COMPONENTS`; zero in the margin.
+
+    Raises
+    ------
+    ValueError
+        If the maps' shape is not *block*'s without *margin*.
     """
     xp = _xp_of(block) if xp is None else xp
     t = scales.truncate
@@ -1243,7 +1356,26 @@ def _free_bytes(xp) -> int:
 
 def auto_chunk(shape, scales: AdaptiveScales, xp) -> int | None:
     """The largest chunk (a multiple of 32, at least 32) whose padded tile fits in free memory;
-    None when the whole volume fits as one tile."""
+    None when the whole volume fits as one tile.
+
+    The free memory is the device's free memory plus cupy's cached pool on the GPU, or half of
+    the available RAM on the CPU. The plan uses 0.9 of it, at 100 bytes per voxel of the
+    padded tile: the chunk with :meth:`AdaptiveScales.halo` on every side.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        The volume's shape (z, y, x).
+    scales : AdaptiveScales
+        The settings; their halo pads each chunk.
+    xp : module
+        ``numpy`` (plan for the CPU) or ``cupy`` (plan for the current GPU).
+
+    Returns
+    -------
+    int or None
+        The chunk side (voxels), or None for one tile.
+    """
     H = scales.halo()
     tile = int((MEMORY_FRACTION * _free_bytes(xp) / BYTES_PER_TILE_VOXEL) ** (1.0 / 3.0))
     if all(n + 2 * H <= tile for n in shape):
@@ -1321,6 +1453,32 @@ def adaptive_structure_tensor(
     replication. *return_maps* also returns ``{"sigma", "rho", "noise"}``: the
     scales in voxels, and the noise's share of the gradient power at sigma 0.5.
     Runs on the GPU (cupy) when there is one; *gpu* False forces the CPU.
+
+    Parameters
+    ----------
+    volume : array_like
+        The image, indexed (z, y, x): a numpy array, or anything sliced like one (a
+        zarr array, a memmap). Only one padded chunk is read at a time.
+    scales : AdaptiveScales, optional
+        The settings; their defaults when None.
+    mask : array_like, optional
+        Nonzero to keep; the volume's shape.
+    threshold : float, optional
+        Keep ``volume > threshold`` (when there is no *mask*).
+    chunk : int, "auto" or None
+        Voxels per side of a chunk.
+    gpu : bool or None
+        None: the GPU when cupy sees one, else the CPU. True: the GPU. False: the CPU.
+    return_maps : bool
+        Also return the maps.
+
+    Returns
+    -------
+    S : numpy.ndarray
+        ``(6, Z, Y, X)`` float32 in the order of :data:`COMPONENTS`.
+    maps : dict of numpy.ndarray
+        With *return_maps* only: ``sigma``, ``rho`` and ``noise``, each ``(Z, Y, X)``
+        float32, NaN outside the mask.
     """
     from .tensor import backend
 
@@ -1389,6 +1547,31 @@ def scale_maps_chunk(
     *mask* / *threshold* of :func:`adaptive_structure_tensor` (the gradients
     and averages see only the kept voxels); the maps are not masked here.
     *backend*, ``(xp, gaussian_filter)``, overrides *gpu*.
+
+    Parameters
+    ----------
+    volume : array_like
+        The whole image, indexed (z, y, x); only the chunk and its halo are read.
+    origin : tuple of int
+        The chunk's first voxel (z, y, x) in *volume*.
+    size : tuple of int
+        The chunk's shape (z, y, x).
+    scales : AdaptiveScales, optional
+        The settings; their defaults when None.
+    support_mask : array_like, optional
+        Nonzero to keep; the volume's shape.
+    threshold : float, optional
+        Keep ``volume > threshold`` (when there is no *support_mask*).
+    gpu : bool or None
+        None: the GPU when cupy sees one, else the CPU. True: the GPU. False: the CPU.
+    backend : tuple, optional
+        ``(xp, gaussian_filter)``: the array module (numpy or cupy) and its Gaussian filter.
+
+    Returns
+    -------
+    dict of numpy.ndarray
+        ``sigma`` and ``rho`` (voxels) and ``noise`` (the noise's share of the gradient
+        power at sigma 0.5), each of shape *size*, float32.
     """
     from .tensor import backend as _backend
 
@@ -1426,7 +1609,34 @@ def scale_maps_volume(
     chunk: int | str | None = "auto",
     gpu: bool | None = None,
 ) -> dict:
-    """``{"sigma", "rho", "noise"}`` over *volume*, without the tensor (see :func:`adaptive_structure_tensor`)."""
+    """``{"sigma", "rho", "noise"}`` over *volume*, without the tensor (see :func:`adaptive_structure_tensor`).
+
+    Exported as ``adaptivest.scale_maps``. The chunks, the halo and the mask work as in
+    :func:`adaptive_structure_tensor`.
+
+    Parameters
+    ----------
+    volume : array_like
+        The image, indexed (z, y, x): a numpy array, or anything sliced like one (a
+        zarr array, a memmap).
+    scales : AdaptiveScales, optional
+        The settings; their defaults when None.
+    mask : array_like, optional
+        Nonzero to keep; the volume's shape.
+    threshold : float, optional
+        Keep ``volume > threshold`` (when there is no *mask*).
+    chunk : int, "auto" or None
+        Voxels per side of a chunk: ``"auto"`` takes the largest that fits the free memory,
+        None computes the volume in one piece.
+    gpu : bool or None
+        None: the GPU when cupy sees one, else the CPU. True: the GPU. False: the CPU.
+
+    Returns
+    -------
+    dict of numpy.ndarray
+        ``sigma`` and ``rho`` (voxels) and ``noise`` (the noise's share of the gradient
+        power at sigma 0.5), each ``(Z, Y, X)`` float32, NaN outside the mask.
+    """
     from .tensor import backend
 
     scales = AdaptiveScales() if scales is None else scales
