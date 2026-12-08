@@ -105,7 +105,7 @@ $$
 `maps["noise"]` is the noise's share of the gradient power at σ 0.5.
 
 The estimate is the power common to every sub-window. Against LADAF-2021-17's medium (an
-independent noise reference) it reads 0.88–0.98 of the true gradient noise in pure
-medium, within about 5% above 0.55 cycles/voxel, and 2.6× too high in dense deep grey
-matter, where texture fills every sub-window. A regular fibre array is counted as noise
+independent noise reference) version 0.2.1 read 0.88–0.98 of the true gradient noise in pure medium, within about 5% above
+0.55 cycles/voxel, and 2.6× too high in dense deep grey matter, where texture fills every
+sub-window (that run's script was not kept; `validation/noise_reference.py` repeats the check). A regular fibre array is counted as noise
 entirely. See [Limitations](limitations.md).

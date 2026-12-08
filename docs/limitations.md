@@ -1,8 +1,7 @@
 # Limitations
 
 - **Texture that fills a window is counted as noise** (see
-  [The local noise and K](method.md#the-local-noise-and-k)), which overstates ρ: by about
-  a third in deep grey matter. A regular fibre array is counted as noise entirely.
+  [The local noise and K](method.md#the-local-noise-and-k)), which overstates ρ. A regular fibre array is counted as noise entirely.
   Odd/even half-reconstructions would give the true local noise. On regular or densely
   packed fibre phantoms the estimate reads 0.94–1.00 of the gradient power where the true
   noise share is 0.53–0.88, so ρ is 1.3–2× the window chosen with the true noise.

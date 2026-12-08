@@ -21,12 +21,12 @@ filters' response to white noise (calculated); in g,k the same replicates withou
 Open markers: ρ ≥ 6, where a 32³ core holds few independent windows. Grey band: period
 ≤ 2.5 voxels.*
 
-- **σ is what the integration predicts**, within 0.5% at every point (dashed under the
-  solid lines in e and i). It is not period/2π: the R-weighted mean of a single sinusoid
+- **σ is what the integration predicts**, within 0.5% at 133 of 144 points (median 0.2%, at most
+  1.6%; dashed under the solid lines in e and i). It is not period/2π: the R-weighted mean of a single sinusoid
   on this grid is 0.8–1.7 × period/2π, and noise pulls weight to the finest scales.
-- **At low noise the error is the phantom's own floor**: the same replicates without
-  noise give the same error, replicate by replicate (0.04–0.12° for d ≥ 4, 0.5–1° at
-  d 2). Near the sampling limit (d ≤ 1.25) nothing reads the lattice.
+- **At low noise the error is close to the phantom's own floor**: the same replicates without
+  noise give nearly the same error (for d ≥ 4, 0.04–0.12° without noise against 0.06–0.13°
+  with it; 0.5–1° at d 2). Near the sampling limit (d ≤ 1.25) nothing reads the lattice.
 - **Scatter at high noise is the test, not the method**: once ρ ≥ 6 a 32³ core holds about
   one independent window, so each replicate is one draw.
 
@@ -75,13 +75,13 @@ h median, i 90th and j 99th percentile (solid: ρ updates; dashed: σ updates; s
 the default computes). Macaque STN at 7 µm and mouse STN at 1.7 µm (the cores of rows 3
 and 4) and human I74 deep brain at 20 µm. Not yet measured with the integrated σ.*
 
-The first σ and ρ updates move directions by a median 3–4° and 0.5–1.4°; every later
-update moves them by under 0.03°, about 50–100 times less per pass. On I74, 0.4% of
+The first σ and ρ updates move directions by a median 3–4° and 0.5–1.4°; every later update moves them by under 0.03°. At the median the second update is 80–350
+times smaller than the first (30–80 times at the 90th percentile). On I74, 0.4% of
 voxels keep moving by more than 1° per pass, alternating between two states.
 
 ## The noise estimate
 
-Against LADAF-2021-17's medium (an independent noise reference) the local noise estimate
-reads 0.88–0.98 of the true gradient noise in pure medium, within about 5% above
-0.55 cycles/voxel, and 2.6× too high in dense deep grey matter, where texture fills every
-sub-window. See [The local noise and K](method.md#the-local-noise-and-k).
+Against LADAF-2021-17's medium (an independent noise reference) the local noise estimate of version 0.2.1 read 0.88–0.98 of the true gradient noise in pure
+medium, within about 5% above 0.55 cycles/voxel, and 2.6× too high in dense deep grey matter,
+where texture fills every sub-window. That run's script was not kept;
+`validation/noise_reference.py` repeats the check. See [The local noise and K](method.md#the-local-noise-and-k).

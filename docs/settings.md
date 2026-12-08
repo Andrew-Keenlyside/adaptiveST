@@ -29,7 +29,7 @@ Two more settings trade accuracy for speed:
 - `passes` (default 2): `passes=1` stops after the first ρ and its σ (faster, less
   accurate).
 - `stride` (default 1): `stride=2` or `4` evaluates the larger windows on a lattice and
-  interpolates (about 1.4x faster, maps within 0.01 in log ρ).
+  interpolates (about 1.4x faster, ρ within 0.005 in log ρ at the median, 0.08 at the 99th percentile).
 
 Lowering `rho_max` or `noise_window` cuts the halo, the memory and the time (see
 [Cost](large-volumes.md#cost)).
@@ -61,9 +61,10 @@ renormalising, so windows grow near the edge); outside the mask the tensor is ze
 the maps NaN, and empty chunks are skipped. The noise spectrum ignores the mask; `K` uses
 the kept voxels.
 
-On I74 at 20 µm, more than 40 voxels inside a white-matter mask nothing changes; within
-5 voxels of its edge an unmasked tensor follows the edge's contrast (direction 6° away,
-median).
+On I74 at 20 µm (version 0.2.x), more than 40 voxels inside a white-matter mask nothing
+changed; within 5 voxels of its edge an unmasked tensor followed the edge's contrast
+(direction 6° away, median). That core was not recorded; `validation/masking.py` repeats
+the comparison on a core you choose.
 
 ## Saving and reusing the settings
 

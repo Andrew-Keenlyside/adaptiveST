@@ -53,12 +53,16 @@ tissue, within about the halo. Compute on a larger volume than you need (see
 ## Cost
 
 - **Halo:** 166 voxels at the defaults ([above](#halo)).
-- **Memory:** about 100 bytes per voxel of the padded tile; `chunk="auto"` picks 128 on
-  a 12 GB GPU (460³ tile, 9.0 GB peak).
-- **Speed:** about 95 s per 128³ chunk on an RTX A2000 (12 GB) with 0.6.1; much slower on
-  the CPU. About half is `K`, measured at each grid σ the core uses. Integrating σ blends
-  the tensor at every grid σ but drops the search, and cost about the same overall (within
-  ±20% per dataset). Fused GPU kernels (default) give 1.17x; `stride=2` about 1.4x more.
+- **Memory:** `chunk="auto"` plans for about 100 bytes per voxel of the padded tile and
+  picks 128 on a 12 GB GPU (460³ tile, 9.1 GiB planned); the measured peak is about 78
+  bytes per voxel (7.6 GB).
+- **Speed:** about 95 s per 128³ chunk on an RTX A2000 (12 GB) with 0.6.1, and 135 s on
+  an RTX A6000 shared with another job with the current version
+  (`validation/benchmark.py`); much slower on the CPU. `K`, measured at each grid σ the
+  core uses, took 38% of that run. Integrating σ (0.7.0) blends the tensor at every grid σ
+  but drops the search, and cost about the same as 0.6.1 overall (within ±20% per
+  dataset). Fused GPU kernels (default) gave 1.17x in 0.6.0; `stride=2` 1.4x or more
+  (1.4–2.9x in repeated runs on the shared GPU).
 
 Lowering `rho_max` or `noise_window` cuts all three.
 

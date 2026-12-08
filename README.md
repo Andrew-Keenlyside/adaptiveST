@@ -80,9 +80,9 @@ between the clean and noisy directions over its sum of `S`. `maps["noise"]` is t
 noise's share of the gradient power at σ 0.5.
 
 The estimate is the power common to every sub-window. Against LADAF-2021-17's medium
-(an independent noise reference) it reads 0.88–0.98 of the true gradient noise in pure
-medium, within about 5% above 0.55 cycles/voxel, and 2.6× too high in dense deep grey
-matter, where texture fills every sub-window. A regular fibre array is counted as noise
+(an independent noise reference) version 0.2.1 read 0.88–0.98 of the true gradient noise in pure medium, within about 5% above
+0.55 cycles/voxel, and 2.6× too high in dense deep grey matter, where texture fills every
+sub-window (that run's script was not kept; `validation/noise_reference.py` repeats the check). A regular fibre array is counted as noise
 entirely.
 
 ### Settings
@@ -149,12 +149,12 @@ filters' response to white noise (calculated); in g,k the same replicates withou
 Open markers: ρ ≥ 6, where a 32³ core holds few independent windows. Grey band: period
 ≤ 2.5 voxels.*
 
-- **σ is what the integration predicts**, within 0.5% at every point (dashed under the
-  solid lines in e and i). It is not period/2π: the R-weighted mean of a single sinusoid
+- **σ is what the integration predicts**, within 0.5% at 133 of 144 points (median 0.2%, at most
+  1.6%; dashed under the solid lines in e and i). It is not period/2π: the R-weighted mean of a single sinusoid
   on this grid is 0.8–1.7 × period/2π, and noise pulls weight to the finest scales.
-- **At low noise the error is the phantom's own floor**: the same replicates without
-  noise give the same error, replicate by replicate (0.04–0.12° for d ≥ 4, 0.5–1° at
-  d 2). Near the sampling limit (d ≤ 1.25) nothing reads the lattice.
+- **At low noise the error is close to the phantom's own floor**: the same replicates without
+  noise give nearly the same error (for d ≥ 4, 0.04–0.12° without noise against 0.06–0.13°
+  with it; 0.5–1° at d 2). Near the sampling limit (d ≤ 1.25) nothing reads the lattice.
 - **Scatter at high noise is the test, not the method**: once ρ ≥ 6 a 32³ core holds about
   one independent window, so each replicate is one draw.
 
@@ -173,27 +173,30 @@ h median, i 90th and j 99th percentile (solid: ρ updates; dashed: σ updates; s
 the default computes). Macaque STN at 7 µm and mouse STN at 1.7 µm (the cores of rows 3
 and 4) and human I74 deep brain at 20 µm. Not yet measured with the integrated σ.*
 
-The first σ and ρ updates move directions by a median 3–4° and 0.5–1.4°; every later
-update moves them by under 0.03°, about 50–100 times less per pass. On I74, 0.4% of
+The first σ and ρ updates move directions by a median 3–4° and 0.5–1.4°; every later update moves them by under 0.03°. At the median the second update is 80–350
+times smaller than the first (30–80 times at the 90th percentile). On I74, 0.4% of
 voxels keep moving by more than 1° per pass, alternating between two states.
 
 ## Cost
 
 - **Halo:** 166 voxels at the defaults (the scale chain's 94 plus the noise window's
   pooling reach, 72); fixed σ 1, ρ 3 needs 12.
-- **Memory:** about 100 bytes per voxel of the padded tile; `chunk="auto"` picks 128 on
-  a 12 GB GPU (460³ tile, 9.0 GB peak).
-- **Speed:** about 95 s per 128³ chunk on an RTX A2000 (12 GB) with 0.6.1; much slower on
-  the CPU. About half is `K`, measured at each grid σ the core uses. Integrating σ blends
-  the tensor at every grid σ but drops the search, and cost about the same overall (within
-  ±20% per dataset). Fused GPU kernels (default) give 1.17x; `stride=2` about 1.4x more.
+- **Memory:** `chunk="auto"` plans for about 100 bytes per voxel of the padded tile and
+  picks 128 on a 12 GB GPU (460³ tile, 9.1 GiB planned); the measured peak is about 78
+  bytes per voxel (7.6 GB).
+- **Speed:** about 95 s per 128³ chunk on an RTX A2000 (12 GB) with 0.6.1, and 135 s on
+  an RTX A6000 shared with another job with the current version
+  (`validation/benchmark.py`); much slower on the CPU. `K`, measured at each grid σ the
+  core uses, took 38% of that run. Integrating σ (0.7.0) blends the tensor at every grid σ
+  but drops the search, and cost about the same as 0.6.1 overall (within ±20% per
+  dataset). Fused GPU kernels (default) gave 1.17x in 0.6.0; `stride=2` 1.4x or more
+  (1.4–2.9x in repeated runs on the shared GPU).
 
 Lowering `rho_max` or `noise_window` cuts all three.
 
 ## Limitations
 
-- **Texture that fills a window is counted as noise** (above), which overstates ρ: by
-  about a third in deep grey matter. Odd/even half-reconstructions would give the true
+- **Texture that fills a window is counted as noise** (above), which overstates ρ. Odd/even half-reconstructions would give the true
   local noise. On regular or densely packed fibre phantoms the estimate reads 0.94–1.00 of
   the gradient power where the true noise share is 0.53–0.88, so ρ is 1.3–2× the window
   chosen with the true noise.
@@ -226,7 +229,7 @@ Lowering `rho_max` or `noise_window` cuts all three.
 | Function | |
 |---|---|
 | `structure_tensor(volume, sigma, rho, *, truncate=3, gpu=None)` | fixed-scale tensor, (6, Z, Y, X) |
-| `AdaptiveScales(precision_deg=15, truncate=3, rho_max=16, noise_window=128, passes=2, stride=1, sigma_rule="integrate", scale_window=0, scale_window_rule="squares")` | the settings; `passes=1` stops after the first ρ and its σ (about 5x faster, less accurate); `stride=2` or `4` evaluates the larger windows on a lattice and interpolates (about 1.4x faster, maps within 0.01 in log ρ) |
+| `AdaptiveScales(precision_deg=15, truncate=3, rho_max=16, noise_window=128, passes=2, stride=1, sigma_rule="integrate", scale_window=0, scale_window_rule="squares")` | the settings; `passes=1` stops after the first ρ and its σ (about 5x faster, less accurate); `stride=2` or `4` evaluates the larger windows on a lattice and interpolates (about 1.4x faster, ρ within 0.005 in log ρ at the median, 0.08 at the 99th percentile) |
 | `adaptive_structure_tensor(volume, scales=None, *, mask=None, threshold=None, chunk="auto", gpu=None, return_maps=False)` | per-voxel-scale tensor |
 | `scale_maps(volume, scales=None, *, mask=None, threshold=None, chunk="auto", gpu=None)` | `{"sigma", "rho", "noise"}` maps only |
 | `scale_maps_chunk(volume, origin, size, scales=None, *, gpu=None)` | one chunk's maps, read with `scales.halo()` of context |
@@ -245,9 +248,10 @@ such as white matter. Gradients are those of the normalised convolution
 `G*(m·I) / G*(m)`, so the mask's edge is never differentiated; only kept voxels are
 averaged (without renormalising, so windows grow near the edge); outside the mask the
 tensor is zero and the maps NaN, and empty chunks are skipped. The noise spectrum ignores
-the mask; `K` uses the kept voxels. On I74 at 20 µm, more than 40 voxels inside a
-white-matter mask nothing changes; within 5 voxels of its edge an unmasked tensor follows
-the edge's contrast (direction 6° away, median).
+the mask; `K` uses the kept voxels. On I74 at 20 µm (version 0.2.x), more than 40 voxels inside a white-matter mask nothing
+changed; within 5 voxels of its edge an unmasked tensor followed the edge's contrast
+(direction 6° away, median). That core was not recorded; `validation/masking.py` repeats
+the comparison on a core you choose.
 
 ## Tests
 
