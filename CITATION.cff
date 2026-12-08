@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+message: "If you use adaptiveST, please cite it as below."
+title: "adaptiveST: 3D structure tensors with per-voxel adaptive scales"
+type: software
+authors:
+  - family-names: Keenlyside
+    given-names: Andrew
+    affiliation: "Department of Mechanical Engineering, University College London"
+  - family-names: Hezhao
+    given-names: Isabella
+    affiliation: "Department of Medical Physics and Biomedical Engineering, University College London"
+  - family-names: Wanjau
+    given-names: Eric
+    affiliation: "Department of Mechanical Engineering, University College London"
+  - family-names: Walsh
+    given-names: Claire
+    affiliation: "Department of Mechanical Engineering, University College London"
+repository-code: "https://github.com/Andrew-Keenlyside/adaptiveST"
+url: "https://andrew-keenlyside.github.io/adaptiveST/"
+license: MIT
+version: 0.7.0
+date-released: "2026-11-26"
+keywords:
+  - structure tensor
+  - orientation
+  - scale selection
+  - X-ray tomography
+  - HiP-CT
+  - microscopy
+  - GPU
