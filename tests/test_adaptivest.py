@@ -99,8 +99,34 @@ def test_local_noise_follows_a_step_in_the_noise():
     assert 2.5 < hi / lo < 6.0  # variance ratio 4
 
 
+def test_white_noise_depends_only_on_the_position_in_the_volume():
+    a = ln.white_noise((5, -3, 40), (40, 40, 40))
+    b = ln.white_noise((0, -32, 32), (64, 96, 64))
+    np.testing.assert_array_equal(a, b[5:45, 29:69, 8:48])
+    assert a.dtype == np.float32 and abs(float(b.mean())) < 0.01 and abs(float(b.std()) - 1.0) < 0.01
+    # neighbouring blocks are different draws
+    assert not np.array_equal(b[:32, :32, :32], b[32:, :32, :32])
+
+
+def test_positioned_noise_draw_brings_chunkings_closer(monkeypatch):
+    """Tiles add the same noise to the same voxels; with one draw per tile (0.7.0) rho differs more."""
+    vol = _tubes(30, noise=0.2)
+
+    def spread():
+        whole = ast.scale_maps(vol, SCALES, chunk=None, gpu=False)["rho"]
+        parts = ast.scale_maps(vol, SCALES, chunk=15, gpu=False)["rho"]
+        return float(np.abs(np.log(parts / whole)).mean())
+
+    positioned = spread()
+    monkeypatch.setattr(
+        ln, "white_noise", lambda origin, shape: np.random.default_rng(ln.SEED).standard_normal(shape, dtype=np.float32)
+    )
+    per_tile = spread()
+    assert positioned < 0.01 and positioned < 0.75 * per_tile
+
+
 def test_adaptive_tensor_agrees_between_chunkings():
-    """The noise and K are window statistics with their own draw per tile: chunkings agree statistically."""
+    """The noise and K are window statistics of each tile, the noise draw follows the volume: chunkings agree closely."""
     vol = _tubes(30, noise=0.2)
     a, ma = ast.adaptive_structure_tensor(vol, SCALES, return_maps=True, gpu=False)
     b, mb = ast.adaptive_structure_tensor(vol, SCALES, chunk=15, return_maps=True, gpu=False)

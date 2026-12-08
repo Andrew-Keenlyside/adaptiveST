@@ -45,9 +45,10 @@ smoothing); ``sigma`` over that ``rho``; ``rho`` again at ``sigma(x)`` (``V``
 blended between the grid sigmas). :func:`adaptivest.eigen` reads FA and the
 direction from the tensor as from a fixed one.
 
-**Chunking** changes the result only statistically: the scale search and the
-blend are local filters inside the halo, but the noise and ``K`` are window
-statistics each tile measures from its own context and its own noise draw.
+**Chunking** changes the result slightly: the scale search and the blend are
+local filters inside the halo, but the noise and ``K`` are window statistics
+each tile measures from its own context. The noise layer itself is drawn by
+position in the volume, so tiles add the same noise to the same voxels.
 """
 
 from __future__ import annotations
@@ -864,8 +865,14 @@ def scale_maps(
     return sig, rho
 
 
-def tile_scales(tile, scales: AdaptiveScales, gaussian_filter, xp, *, margin: int = 0, support=None):
+def tile_scales(
+    tile, scales: AdaptiveScales, gaussian_filter, xp, *, margin: int = 0, support=None, origin=None
+):
     """The noise and the scale maps of a padded tile.
+
+    *origin* is the position in the volume of the tile's first voxel (its
+    margin included); given, the noise layer is drawn by position in the
+    volume, so tiles that overlap add the same noise to the same voxels.
 
     Returns ``(block, support, margin, sigma, rho, noise)``: *tile* without the
     noise window's pooling reach (up to *margin*), its support, the margin left,
@@ -875,7 +882,7 @@ def tile_scales(tile, scales: AdaptiveScales, gaussian_filter, xp, *, margin: in
     from .local_noise import KMaps, LocalNoise, pool_reach
 
     tile = xp.asarray(tile, dtype=xp.float32)
-    ln = LocalNoise(tile, scales.rho_max, scales.noise_window, gaussian_filter, xp)
+    ln = LocalNoise(tile, scales.rho_max, scales.noise_window, gaussian_filter, xp, origin=origin)
     noisy = tile + ln.layer()
     share = ln.share()
     del ln
@@ -1083,6 +1090,7 @@ def adaptive_tensor_block(
     maps=None,
     margin: int = 0,
     support=None,
+    origin=None,
 ):
     """``S`` (6, *block.shape) at *tensor_dtype*: the tensor at each voxel's own (sigma, rho), blended.
 
@@ -1091,12 +1099,13 @@ def adaptive_tensor_block(
     context only: the tensor is computed for the block without it (zero there),
     each (sigma, rho) pair only where that part uses it. *support* (0/1, the
     block's shape) restricts every gradient and every average to the supported
-    voxels: the tensor sees only their intensities.
+    voxels: the tensor sees only their intensities. *origin* is the position
+    in the volume of the block's first voxel (see :func:`tile_scales`).
     """
     xp = _xp_of(block) if xp is None else xp
     full = tuple(int(n) for n in block.shape)
     block, support, m, sig, rho, share = tile_scales(
-        block, scales, gaussian_filter, xp, margin=margin, support=support
+        block, scales, gaussian_filter, xp, margin=margin, support=support, origin=origin
     )
     off = (full[0] - block.shape[0]) // 2
     shape = tuple(int(n) for n in block.shape)
@@ -1267,6 +1276,7 @@ def adaptive_structure_tensor(
                 maps=got,
                 margin=H,
                 support=_support(mask, threshold, pad, origin, size, H, xp),
+                origin=tuple(int(o) - H for o in origin),
             )
             core = tuple(slice(H, H + n) for n in size)
             Sc = St[(slice(None), *core)]
@@ -1299,8 +1309,9 @@ def scale_maps_chunk(
     """``{"sigma", "rho", "noise"}`` (host float32, shape *size*) for the chunk of *volume* at *origin*.
 
     The chunk is read with :meth:`AdaptiveScales.halo` of context (edge
-    replicated outside the volume), so any chunking of a volume gives the same
-    maps up to each chunk's own noise draw. *support_mask* / *threshold* are
+    replicated outside the volume) and its noise layer is drawn by position in
+    the volume, so any chunking of a volume gives closely agreeing maps (not
+    identical: the noise windows are cut at each tile's faces). *support_mask* / *threshold* are
     *mask* / *threshold* of :func:`adaptive_structure_tensor` (the gradients
     and averages see only the kept voxels); the maps are not masked here.
     *backend*, ``(xp, gaussian_filter)``, overrides *gpu*.
@@ -1314,7 +1325,13 @@ def scale_maps_chunk(
     size = tuple(int(n) for n in size)
     pad = xp.asarray(_read_padded(volume, origin, size, H))
     _, _, m, sig, rho, share = tile_scales(
-        pad, scales, gf, xp, margin=H, support=_support(support_mask, threshold, pad, origin, size, H, xp)
+        pad,
+        scales,
+        gf,
+        xp,
+        margin=H,
+        support=_support(support_mask, threshold, pad, origin, size, H, xp),
+        origin=tuple(o - H for o in origin),
     )
     core = tuple(slice(m, m + n) for n in size)
     out = {}

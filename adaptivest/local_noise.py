@@ -38,9 +38,12 @@ the linear range (``K S`` and the angle below half a random axis's). Larger
 windows use tensors on a 2× or 4× lattice.
 
 Approximations: each tile computes these window statistics from its own context,
-so near a tile's faces the windows are truncated and the noise layer is a
-different draw; the results agree between chunkings only statistically, not to
-the bit.
+so near a tile's faces the windows are truncated, and the bands are split by a
+transform of the whole tile. The noise layer is drawn by voxel position in the
+volume when the tile's origin is given (:func:`white_noise`), so two tiles add
+the same noise to the same voxel and their maps agree closely; without an
+origin each tile has its own draw and chunkings agree only statistically. In
+neither case do they agree to the bit.
 """
 
 from __future__ import annotations
@@ -70,6 +73,13 @@ LEVEL_BAND = 0.5
 #: The noise draw's seed: fixed, so a run is reproducible on the CPU and the GPU alike.
 SEED = 0
 
+#: Side (voxels) of the blocks the positioned noise draw is made in: block ``(i, j, k)`` covers the
+#: volume's voxels ``[32 i, 32 i + 32)`` on each axis and has its own generator.
+DRAW_BLOCK = 32
+#: Added to a block's index to seed its generator (seeds are not negative; a tile's halo reaches
+#: below voxel 0 of the volume).
+_DRAW_OFFSET = 1 << 20
+
 
 def cell(noise_window: float) -> int:
     """The coarse cell (voxels) of the band-power and K maps: a sixteenth of the window, at least 1."""
@@ -96,6 +106,34 @@ def band_edges(rho_max: float, noise_window: float) -> np.ndarray:
     kk = np.sort(kk[kk >= kres])
     inner = kk[np.minimum((np.arange(1, nb) * len(kk)) // nb, len(kk) - 1)]
     return np.concatenate([[kres], inner, [math.sqrt(3.0) / 2.0 + 1e-6]])
+
+
+def white_noise(origin, shape) -> np.ndarray:
+    """Unit white noise (host float32, *shape*) for the voxels ``[origin, origin + shape)`` of a volume.
+
+    The value at a voxel depends only on its position in the volume, never on
+    the tile it is read in: the volume is cut into blocks of :data:`DRAW_BLOCK`
+    voxels from voxel 0 and each block is drawn by a generator seeded with
+    :data:`SEED` and the block's index. *origin* may be negative (a halo beyond
+    the volume's first face).
+    """
+    lo = np.asarray([int(o) for o in origin], dtype=np.int64)
+    shape = tuple(int(n) for n in shape)
+    hi = lo + np.asarray(shape, dtype=np.int64)
+    B = DRAW_BLOCK
+    out = np.empty(shape, dtype=np.float32)
+    first, last = lo // B, -(-hi // B)
+    for bz in range(int(first[0]), int(last[0])):
+        for by in range(int(first[1]), int(last[1])):
+            for bx in range(int(first[2]), int(last[2])):
+                seed = [SEED, bz + _DRAW_OFFSET, by + _DRAW_OFFSET, bx + _DRAW_OFFSET]
+                blk = np.random.default_rng(seed).standard_normal((B, B, B), dtype=np.float32)
+                b0 = np.asarray([bz, by, bx], dtype=np.int64) * B
+                s, e = np.maximum(lo, b0), np.minimum(hi, b0 + B)
+                dst = tuple(slice(int(a - o), int(b - o)) for a, b, o in zip(s, e, lo))
+                src = tuple(slice(int(a - o), int(b - o)) for a, b, o in zip(s, e, b0))
+                out[dst] = blk[src]
+    return out
 
 
 def _ndi(xp):
@@ -185,10 +223,14 @@ class LocalNoise:
     """The noise of a tile, measured voxel by voxel from its window, and the tile plus one draw of it.
 
     The tile is padded (reflected) to whole cells; every map covers the padded tile.
+    *origin*, the position in the volume of the tile's first voxel, makes the
+    noise layer's draw follow the volume (:func:`white_noise`); None draws one
+    array per tile.
     """
 
-    def __init__(self, tile, rho_max, noise_window, gaussian_filter, xp):
+    def __init__(self, tile, rho_max, noise_window, gaussian_filter, xp, origin=None):
         ndi = _ndi(xp)
+        self.origin = None if origin is None else tuple(int(o) for o in origin)
         W = float(noise_window)
         c, L = cell(W), subwindow(W)
         self.xp, self.c, self.shape = xp, c, tuple(int(n) for n in tile.shape)
@@ -255,7 +297,11 @@ class LocalNoise:
     def layer(self):
         """One draw of the tile's local noise (the tile's shape)."""
         xp = self.xp
-        white = xp.asarray(np.random.default_rng(SEED).standard_normal(self.pshape, dtype=np.float32))
+        if self.origin is None:
+            white = np.random.default_rng(SEED).standard_normal(self.pshape, dtype=np.float32)
+        else:
+            white = white_noise(self.origin, self.pshape)
+        white = xp.asarray(white)
         Fw = xp.fft.rfftn(white)
         del white
         layer = xp.zeros(self.pshape, dtype=xp.float32)

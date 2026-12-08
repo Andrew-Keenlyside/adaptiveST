@@ -198,7 +198,9 @@ Lowering `rho_max` or `noise_window` cuts all three.
   meet. Compute on a larger volume than you need.
 - **The noise draw is isotropic within each band**; axis-dependent noise (CT streaks) is
   not reproduced.
-- **Chunking changes the result statistically:** each tile draws its own noise.
+- **Chunking changes the result slightly:** the noise is drawn by position in the volume,
+  so tiles add the same noise to the same voxels, but each tile's noise windows are cut at
+  its faces.
 - **Bright specks and strong edges get small windows,** and bias is not modelled: the
   rule limits noise only. At a sharp tissue interface the integrated σ also leans to the
   coarse scales, so the tensor reads the interface's orientation; mask the structure to
