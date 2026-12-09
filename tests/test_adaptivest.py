@@ -511,3 +511,19 @@ def test_integrated_sigma_moves_smoothly_as_an_edge_grows():
         assert float(np.median(s[8:16, 8:40, 8:40])) == pytest.approx(0.95, abs=0.1)
     assert np.all(np.diff(band) > 0)
     assert np.max(np.diff(np.log(band))) < 0.5 * np.log(np.sqrt(2))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_zero_tensor_has_an_undefined_direction_without_a_warning(dtype):
+    import warnings
+
+    z = np.zeros(4, dtype)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        s = ad.perturbation_factor(z, z, z, np)
+        S = np.zeros((6, 2, 2, 2), dtype)
+        V = ad._variance_from(S, 1e-3, ad.AdaptiveScales(), gaussian_filter, np)
+    assert np.all(np.isposinf(s))
+    assert np.allclose(V, ad.V_RANDOM)
+    l1, l2, l3 = (np.array([3.0]), np.array([2.0]), np.array([1.0]))
+    assert ad.perturbation_factor(l1, l2, l3, np)[0] == pytest.approx(4 / 4 + 3 / 1)

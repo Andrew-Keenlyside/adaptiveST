@@ -364,9 +364,18 @@ def eigvals_sym3(S, xp):
 
 
 def perturbation_factor(l1, l2, l3, xp):
-    """``S = (l1 + l3)/(l1 - l3)^2 + (l2 + l3)/(l2 - l3)^2``: small where the smallest eigenvector is well determined."""
-    eps = 1e-12 * xp.maximum(xp.abs(l1), 1e-300)
-    return (l1 + l3) / xp.maximum(l1 - l3, eps) ** 2 + (l2 + l3) / xp.maximum(l2 - l3, eps) ** 2
+    """``S = (l1 + l3)/(l1 - l3)^2 + (l2 + l3)/(l2 - l3)^2``: small where the smallest eigenvector is well determined.
+
+    Where the tensor is zero (``l1 == 0``: a flat region, such as constant padding) the direction is
+    undefined and ``S`` is ``+inf``; callers treat a non-finite ``S`` as a random direction. The
+    eigenvalues are taken in float64, so the gap's floor ``1e-12 * |l1|`` does not underflow when squared.
+    """
+    l1, l2, l3 = (xp.asarray(a, dtype=xp.float64) for a in (l1, l2, l3))
+    scale = xp.abs(l1)
+    flat = ~(scale > 0)  # also where l1 is NaN
+    eps = xp.where(flat, 1.0, 1e-12 * scale)
+    s = (l1 + l3) / xp.maximum(l1 - l3, eps) ** 2 + (l2 + l3) / xp.maximum(l2 - l3, eps) ** 2
+    return xp.where(flat, xp.inf, s)
 
 
 def _log_weights(x, grid, xp):
@@ -484,7 +493,8 @@ __device__ __forceinline__ double nmax(double a, double b) {  // numpy's maximum
     return (a > b || isnan(a)) ? a : b;
 }
 __device__ __forceinline__ double pfactor(double l1, double l2, double l3) {
-    double eps = 1e-12 * nmax(fabs(l1), 1e-300);
+    if (!(fabs(l1) > 0.0)) return __longlong_as_double(0x7ff0000000000000LL);  // +inf: zero tensor (or NaN): direction undefined
+    double eps = 1e-12 * fabs(l1);
     double d1 = nmax(l1 - l3, eps), d2 = nmax(l2 - l3, eps);
     return (l1 + l3) / pow(d1, 2.0) + (l2 + l3) / pow(d2, 2.0);
 }
@@ -629,9 +639,11 @@ def _variance_from(S, kk, scales, gaussian_filter, xp, smooth=V_SMOOTH):
     for z in range(0, V.shape[0], SLAB):
         sl = slice(z, z + SLAB)
         l1, l2, l3 = eigvals_sym3(S[:, sl], xp)
-        v = xp.clip((kk[sl] if per_voxel else kk) * perturbation_factor(l1, l2, l3, xp), 1e-8, V_RANDOM)
-        V[sl] = xp.where(xp.isfinite(v), v, V_RANDOM)
-        del l1, l2, l3, v
+        s = perturbation_factor(l1, l2, l3, xp)
+        fin = xp.isfinite(s)  # an undefined direction (S = inf) is a random one
+        v = xp.clip((kk[sl] if per_voxel else kk) * xp.where(fin, s, 0.0), 1e-8, V_RANDOM)
+        V[sl] = xp.where(fin & xp.isfinite(v), v, V_RANDOM)
+        del l1, l2, l3, v, s, fin
     del S
     return gaussian_filter(V, smooth, mode="nearest", truncate=scales.truncate)
 
