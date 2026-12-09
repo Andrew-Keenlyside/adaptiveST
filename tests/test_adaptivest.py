@@ -173,7 +173,12 @@ def test_white_noise_depends_only_on_the_position_in_the_volume():
 
 
 def test_positioned_noise_draw_brings_chunkings_closer(monkeypatch):
-    """Tiles add the same noise to the same voxels; with one draw per tile (0.7.0) rho differs more."""
+    """Tiles add the same noise to the same voxels; with one draw per tile (0.7.0) rho differs more.
+
+    Mean |log rho| between chunkings: 0.025 positioned against 0.120 per tile. (With the edge-replicated
+    padding used before, rho on this small volume sat at the grid's floor, 1.43 against 1.41, so the
+    chunkings agreed to 0.007 for that reason.)
+    """
     vol = _tubes(30, noise=0.2)
 
     def spread():
@@ -186,7 +191,7 @@ def test_positioned_noise_draw_brings_chunkings_closer(monkeypatch):
         ln, "white_noise", lambda origin, shape: np.random.default_rng(ln.SEED).standard_normal(shape, dtype=np.float32)
     )
     per_tile = spread()
-    assert positioned < 0.01 and positioned < 0.75 * per_tile
+    assert positioned < 0.04 and positioned < 0.4 * per_tile
 
 
 def test_adaptive_tensor_agrees_between_chunkings():
@@ -321,11 +326,7 @@ def test_more_noise_gives_larger_windows():
 
 
 @pytest.mark.gpu
-@pytest.mark.xfail(
-    reason="K is unreliable where a tile is edge-replicated along two axes (most of this small volume's tile): "
-    "the padded voxels' perturbation factors dominate its ratio of sums, differently on the two backends",
-    strict=False,
-)
+
 def test_gpu_matches_cpu():
     pytest.importorskip("cupy")
     vol = _tubes(30, noise=0.2)
@@ -527,3 +528,39 @@ def test_zero_tensor_has_an_undefined_direction_without_a_warning(dtype):
     assert np.allclose(V, ad.V_RANDOM)
     l1, l2, l3 = (np.array([3.0]), np.array([2.0]), np.array([1.0]))
     assert ad.perturbation_factor(l1, l2, l3, np)[0] == pytest.approx(4 / 4 + 3 / 1)
+
+
+def test_padding_mirrors_the_volume_beyond_its_faces():
+    vol = np.arange(5 * 4 * 3, dtype=np.float32).reshape(5, 4, 3)
+    got = ad._read_padded(vol, (0, 0, 0), (5, 4, 3), 2)
+    assert np.array_equal(got, np.pad(vol, 2, mode="reflect"))
+    long = ad._read_padded(vol, (1, 1, 1), (2, 2, 1), 7)  # halo longer than the volume: repeated mirrors
+    ref = np.pad(vol, 9, mode="reflect")[3:3 + 16, 3:3 + 16, 3:3 + 15]
+    assert np.array_equal(long, ref)
+    inner = ad._read_padded(vol, (2, 1, 1), (1, 2, 1), 1)  # inside: a plain read
+    assert np.array_equal(inner, vol[1:4, 0:4, 0:3])
+
+
+@pytest.mark.gpu
+def test_rho_near_the_volume_faces_matches_the_interior():
+    """Edge-replicated padding read as noise-free: rho fell to under half within half the noise window."""
+    pytest.importorskip("cupy")
+    rng = np.random.default_rng(0)
+    n, d = 160, 4.0
+    u = rng.standard_normal(3)
+    u /= np.linalg.norm(u)
+    e1 = np.cross(u, [1.0, 0.0, 0.0] if abs(u[0]) < 0.9 else [0.0, 1.0, 0.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(u, e1)
+    z, y, x = (np.arange(n, dtype=np.float32) - n / 2 for _ in range(3))
+    Z, Y, X = z[:, None, None], y[None, :, None], x[None, None, :]
+    a, b = e1[0] * Z + e1[1] * Y + e1[2] * X, e2[0] * Z + e2[1] * Y + e2[2] * X
+    r = np.hypot(a - 2 * d * np.round(a / (2 * d)), b - 2 * d * np.round(b / (2 * d)))
+    vol = (np.clip(d / 2 - r + 0.5, 0, 1) + rng.normal(0, 0.5, (n, n, n))).astype(np.float32)
+    sc = ast.AdaptiveScales(rho_max=8, noise_window=64, passes=1)
+    rho = np.asarray(ast.scale_maps(vol, sc, chunk=n, gpu=True)["rho"])
+    zz, yy, xx = np.indices(rho.shape)
+    dist = np.minimum.reduce([zz, yy, xx, n - 1 - zz, n - 1 - yy, n - 1 - xx])
+    centre = np.median(rho[dist >= n // 2 - 8])
+    for lo in (0, 8, 16, 24):
+        assert np.median(rho[(dist >= lo) & (dist < lo + 8)]) / centre > 0.9

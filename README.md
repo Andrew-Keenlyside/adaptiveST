@@ -203,9 +203,9 @@ Lowering `rho_max` or `noise_window` cuts all three.
 - **Crossings and isotropic texture get large windows.** At a crossing ρ was about 2.7×
   the window chosen with the true noise in a phantom; texture with no orientation drives ρ
   to `rho_max`.
-- **Near a volume's faces** the large windows and the noise window see edge replication,
-  not tissue, within about the halo. On the GPU, `K` falls towards zero where two faces
-  meet. Compute on a larger volume than you need.
+- **Near a volume's faces** the windows see the volume mirrored, not tissue. The mirror keeps the
+  texture and noise statistics, so ρ there matches the interior, but any structure within about ρ of a face
+  is folded back on itself. Compute on a larger volume than you need where the faces matter.
 - **The noise draw is isotropic within each band**; axis-dependent noise (CT streaks) is
   not reproduced. Noise that is stronger along some directions than others also biases the
   directions themselves: at σ near 0.5 they turn toward the direction where the noise is

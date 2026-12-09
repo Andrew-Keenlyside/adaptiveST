@@ -36,7 +36,7 @@ its faces.
 ## Halo
 
 A chunk is read with [`AdaptiveScales.halo()`][adaptivest.AdaptiveScales.halo]
-voxels of context on every side, edge-replicated outside the volume. At the defaults
+voxels of context on every side, mirrored beyond the volume's faces. At the defaults
 this is 166 voxels: the scale chain's 94 plus the noise window's pooling reach, 72. A
 fixed σ 1, ρ 3 needs 12.
 
@@ -46,9 +46,8 @@ scales.halo()           # 166
 ast.blend_halo(scales)  # 82: the context the tensor step alone needs
 ```
 
-Near a volume's faces the large windows and the noise window see edge replication, not
-tissue, within about the halo. Compute on a larger volume than you need (see
-[Limitations](limitations.md)).
+Near a volume's faces the windows see the mirrored volume, not tissue: ρ matches the interior, but
+structure within about ρ of a face is folded back on itself (see [Limitations](limitations.md)).
 
 ## Cost
 
@@ -86,12 +85,12 @@ origin, size = (256, 0, 128), (128, 128, 128)
 
 
 def padded(volume, origin, size, m):
-    """The chunk at origin, with m voxels of context on every side (edge-replicated outside the volume)."""
+    """The chunk at origin, with m voxels of context on every side (mirrored beyond the volume's faces)."""
     lo = [o - m for o in origin]
     hi = [o + n + m for o, n in zip(origin, size)]
     inside = tuple(slice(max(a, 0), min(b, s)) for a, b, s in zip(lo, hi, volume.shape))
     pad = [(max(0, -a), max(0, b - s)) for a, b, s in zip(lo, hi, volume.shape)]
-    return np.pad(np.asarray(volume[inside], np.float32), pad, mode="edge")
+    return np.pad(np.asarray(volume[inside], np.float32), pad, mode="reflect")
 
 
 # Step 1: the maps of one chunk (read with scales.halo() of context), stored at float16

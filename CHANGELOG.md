@@ -23,6 +23,15 @@ are on [PyPI](https://pypi.org/project/adaptiveST/) and tagged in this repositor
   synthetic phantom, continuous integration, a contributing guide, a code of conduct and a citation file.
 
 ### Fixed
+- **ρ was too small near a volume's faces.** Beyond a face the volume was padded by repeating the face
+  voxel. That slab has no variation across the face, and the minimum-statistics noise estimate read it as
+  noise-free, so `K` and ρ fell near every face. At the defaults, on a phantom, ρ was 0.26 of the interior
+  value within 32 voxels of a face and recovered by about 64 voxels. The volume is now mirrored beyond
+  its faces (`numpy.pad` mode "reflect"); ρ at the face is within 8% of the interior. Results change
+  within about 64 voxels of a volume's faces.
+- **No NaN where a tensor is zero.** Where all three eigenvalues are zero (flat regions), the perturbation
+  factor was 0/0 = NaN, with a RuntimeWarning on the CPU. It is now +inf, which callers already read as an
+  undefined direction, so the maps are unchanged.
 - A test expected settings saved before 0.7.0 to reload with the new default `sigma_rule`. They reload,
   by design, with `"select"`.
 

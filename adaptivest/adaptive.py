@@ -1340,14 +1340,33 @@ def adaptive_tensor_block(
 # ---------------------------------------------------------------------------
 
 
+def _mirror_index(lo: int, hi: int, n: int) -> np.ndarray:
+    """Indices into ``[0, n)`` for positions ``lo..hi-1``, mirrored about the first and last voxels' centres."""
+    i = np.arange(lo, hi)
+    if n == 1:
+        return np.zeros_like(i)
+    p = 2 * (n - 1)
+    i = np.mod(i, p)
+    return np.where(i < n, i, p - i)
+
+
 def _read_padded(volume, origin, size, halo):
-    """The region ``[origin - halo, origin + size + halo)`` of *volume*, edge-replicated outside it, float32."""
+    """The region ``[origin - halo, origin + size + halo)`` of *volume*, float32, mirrored beyond its faces.
+
+    Beyond a face the volume is reflected about the face voxel (``numpy.pad`` mode "reflect", repeated
+    for halos longer than the volume). A mirror keeps the image's texture and noise statistics; a
+    replicated edge voxel is a slab with no variation across the face, which the minimum-statistics
+    noise estimate read as noise-free, so rho came out low within about half the noise window of
+    every face.
+    """
     shape = np.asarray(volume.shape)
     lo, hi = np.asarray(origin) - halo, np.asarray(origin) + np.asarray(size) + halo
-    clo, chi = np.maximum(lo, 0), np.minimum(hi, shape)
-    a = np.asarray(volume[tuple(slice(int(x), int(y)) for x, y in zip(clo, chi))], np.float32)
-    pad = [(int(c - lo_), int(hi_ - d)) for c, lo_, hi_, d in zip(clo, lo, hi, chi)]
-    return np.pad(a, pad, mode="edge") if any(p != (0, 0) for p in pad) else a
+    if np.all(lo >= 0) and np.all(hi <= shape):
+        return np.asarray(volume[tuple(slice(int(x), int(y)) for x, y in zip(lo, hi))], np.float32)
+    idx = [_mirror_index(int(a), int(b), int(n)) for a, b, n in zip(lo, hi, shape)]
+    box = tuple(slice(int(i.min()), int(i.max()) + 1) for i in idx)
+    a = np.asarray(volume[box], np.float32)
+    return a[np.ix_(*[i - int(i.min()) for i in idx])]
 
 
 #: Peak device bytes per voxel of a padded tile (measured: 76-93 at rho_max 16 on cupy, chunks 64-128), for "auto".
