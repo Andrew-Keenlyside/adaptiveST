@@ -153,7 +153,7 @@ class AdaptiveScales:
     #: Width (voxels) of the window the noise and ``K`` are measured in at each voxel.
     noise_window: float = NOISE_WINDOW
     #: Passes of the rho search: 2, rho at SIGMA0, sigma over it, rho again at sigma(x); 1, the first rho
-    #: and the sigma over it (about 4 times faster; directions in tissue move by a median 0.5 degrees).
+    #: and the sigma over it (about 5 times faster; directions in tissue move by a median 0.5 degrees).
     passes: int = 2
     #: Lattice step (1, 2 or 4 voxels) the scale searches evaluate the larger windows on, as ``K`` does:
     #: the tensor, its variance and the windowed energies at a window of 2.8 voxels or more are computed

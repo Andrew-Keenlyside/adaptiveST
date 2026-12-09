@@ -16,7 +16,10 @@
   directions themselves: at σ near 0.5 they turn toward the direction where the noise is
   weakest, and a larger ρ does not remove this. In a phantom whose noise had no power
   along one axis, fibres across that axis read along it (median error 73° at ρ 2, 89° at
-  ρ 16); whitening the noise first brought the error to 0.4–8°. Check for an orientation
+  ρ 16); whitening with the true noise brought the error to 0.4–8°.
+  Estimated from the image, the noise's directional shape is not yet good enough to correct
+  this: texture inflates the estimate, and on real white-matter cores a correction built
+  from it reversed the lean rather than removing it. Check for an orientation
   preference that weakens as σ grows.
 - **Chunking changes the result slightly:** the noise is drawn by position in the volume,
   so tiles add the same noise to the same voxels, but each tile's noise windows are cut at

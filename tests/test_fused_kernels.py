@@ -73,7 +73,6 @@ def test_perturbation_factor_kernel_matches_numpy_on_zero_and_random_tensors():
     S = rng.normal(size=(6,) + N).astype(np.float32)
     S[:3] = np.abs(S[:3]) * 3
     S[:, :4] = 0.0  # flat slab: zero tensor
-    e_ref, sf_ref = None, None
     l1, l2, l3 = A.eigvals_sym3(S, np)
     sf_ref = A.perturbation_factor(l1, l2, l3, np).astype(np.float32)
     *_, sf = A._kernel("directions")(*cp.asarray(S))
