@@ -14,7 +14,7 @@ pip install adaptiveST          # CPU
 pip install "adaptiveST[gpu]"   # + CuPy (CUDA 12)
 ```
 
-From a clone: `pip install -e .` (or `-e ".[gpu]"`). Since 0.7.0 the derivative scale is integrated by
+Documentation: <https://andrew-keenlyside.github.io/adaptiveST/>. From a clone: `pip install -e .` (or `-e ".[gpu]"`). Since 0.7.0 the derivative scale is integrated by
 default; 0.6.1 selected it, and `sigma_rule="select"` reproduces that.
 
 ## Quick start
@@ -80,9 +80,9 @@ between the clean and noisy directions over its sum of `S`. `maps["noise"]` is t
 noise's share of the gradient power at σ 0.5.
 
 The estimate is the power common to every sub-window. Against LADAF-2021-17's medium
-(an independent noise reference) it reads 0.88–0.98 of the true gradient noise in pure
-medium, within about 5% above 0.55 cycles/voxel, and 2.6× too high in dense deep grey
-matter, where texture fills every sub-window. A regular fibre array is counted as noise
+(an independent noise reference) version 0.2.1 read 0.88–0.98 of the true gradient noise in pure medium, within about 5% above
+0.55 cycles/voxel, and 2.6× too high in dense deep grey matter, where texture fills every
+sub-window (that run's script was not kept; `validation/noise_reference.py` repeats the check). A regular fibre array is counted as noise
 entirely.
 
 ### Settings
@@ -96,6 +96,8 @@ entirely.
 | `chunk` | `"auto"` | tile side; `"auto"` takes the largest padded tile that fits free memory |
 | `truncate` | 3 | Gaussian kernel radius in s.d. |
 | `sigma_rule` | `"integrate"` | `"select"`: 0.6.1's first peak of R and a tensor at that σ; settings saved by 0.6.1 load as `"select"` |
+| `scale_window` | `0` | above 0: each derivative scale s gets its own window, at most `rho_max`, so no scale is averaged over a window smaller than `scale_window` × s. ρ(x) is still the noise test's window. Needs `sigma_rule="integrate"` |
+| `scale_window_rule` | `"squares"` | how that window is built: `"squares"`, √(ρ(x)² + (`scale_window` × s)²), keeps ρ(x)'s variation everywhere; `"larger"`, the larger of ρ(x) and `scale_window` × s |
 
 **Choosing θ from a tracker's tolerance.** A tracker that rejects links more than α
 apart wrongly rejects a correct link with probability about `exp(−α²/2θ²)`, so
@@ -137,8 +139,8 @@ further scale pass moves the directions (see [Convergence of the passes](#conver
 
 *Parallel cylinders of diameter d separated by gaps of d (period 2d), contrast 1, in white
 noise. **a–d** the phantoms (shown along the image axes; in the runs the fibre direction and
-lattice rotation are random): across and along the fibres at d 4, across at d 6, and d 6
-with noise s.d. 0.94. **e–l** 12 diameters × 12 noise levels × 6 replicates, each with
+lattice rotation are random): across and along the fibres at d 4, across at d 8, and d 4
+with noise s.d. 0.58. **e–l** 12 diameters × 12 noise levels × 6 replicates, each with
 its own fibre direction, lattice rotation, phase and noise draw; the median over each 32³
 core, geometric mean over replicates and 95% CI. e–h against diameter, i–l against noise.
 **e,i** σ; **f,j** ρ; **g,k** direction error; **h,l** estimated / true noise share.
@@ -147,12 +149,12 @@ filters' response to white noise (calculated); in g,k the same replicates withou
 Open markers: ρ ≥ 6, where a 32³ core holds few independent windows. Grey band: period
 ≤ 2.5 voxels.*
 
-- **σ is what the integration predicts**, within 0.5% at every point (dashed under the
-  solid lines in e and i). It is not period/2π: the R-weighted mean of a single sinusoid
+- **σ is what the integration predicts**, within 0.5% at 133 of 144 points (median 0.2%, at most
+  1.6%; dashed under the solid lines in e and i). It is not period/2π: the R-weighted mean of a single sinusoid
   on this grid is 0.8–1.7 × period/2π, and noise pulls weight to the finest scales.
-- **At low noise the error is the phantom's own floor**: the same replicates without
-  noise give the same error, replicate by replicate (0.04–0.12° for d ≥ 4, 0.5–1° at
-  d 2). Near the sampling limit (d ≤ 1.25) nothing reads the lattice.
+- **At low noise the error is close to the phantom's own floor**: the same replicates without
+  noise give nearly the same error (for d ≥ 4, 0.04–0.12° without noise against 0.06–0.13°
+  with it; 0.5–1° at d 2). Near the sampling limit (d ≤ 1.25) nothing reads the lattice.
 - **Scatter at high noise is the test, not the method**: once ρ ≥ 6 a 32³ core holds about
   one independent window, so each replicate is one draw.
 
@@ -171,34 +173,52 @@ h median, i 90th and j 99th percentile (solid: ρ updates; dashed: σ updates; s
 the default computes). Macaque STN at 7 µm and mouse STN at 1.7 µm (the cores of rows 3
 and 4) and human I74 deep brain at 20 µm. Not yet measured with the integrated σ.*
 
-The first σ and ρ updates move directions by a median 3–4° and 0.5–1.4°; every later
-update moves them by under 0.03°, about 50–100 times less per pass. On I74, 0.4% of
+The first σ and ρ updates move directions by a median 3–4° and 0.5–1.4°; every later update moves them by under 0.03°. At the median the second update is 80–350
+times smaller than the first (30–80 times at the 90th percentile). On I74, 0.4% of
 voxels keep moving by more than 1° per pass, alternating between two states.
 
 ## Cost
 
 - **Halo:** 166 voxels at the defaults (the scale chain's 94 plus the noise window's
   pooling reach, 72); fixed σ 1, ρ 3 needs 12.
-- **Memory:** about 100 bytes per voxel of the padded tile; `chunk="auto"` picks 128 on
-  a 12 GB GPU (460³ tile, 9.0 GB peak).
-- **Speed:** about 95 s per 128³ chunk on an RTX A2000 (12 GB) with 0.6.1; much slower on
-  the CPU. About half is `K`, measured at each grid σ the core uses. Integrating σ blends
-  the tensor at every grid σ but drops the search, and cost about the same overall (within
-  ±20% per dataset). Fused GPU kernels (default) give 1.17x; `stride=2` about 1.4x more.
+- **Memory:** `chunk="auto"` plans for about 100 bytes per voxel of the padded tile and
+  picks 128 on a 12 GB GPU (460³ tile, 9.1 GiB planned); the measured peak is about 78
+  bytes per voxel (7.6 GB).
+- **Speed:** about 95 s per 128³ chunk on an RTX A2000 (12 GB) with 0.6.1, and 135 s on
+  an RTX A6000 shared with another job with the current version
+  (`validation/benchmark.py`); much slower on the CPU. `K`, measured at each grid σ the
+  core uses, took 38% of that run. Integrating σ (0.7.0) blends the tensor at every grid σ
+  but drops the search, and cost about the same as 0.6.1 overall (within ±20% per
+  dataset). Fused GPU kernels (default) gave 1.17x in 0.6.0; `stride=2` 1.4x or more
+  (1.4–2.9x in repeated runs on the shared GPU).
 
 Lowering `rho_max` or `noise_window` cuts all three.
 
 ## Limitations
 
-- **Texture that fills a window is counted as noise** (above), which overstates ρ: by
-  about a third in deep grey matter. Odd/even half-reconstructions would give the true
-  local noise.
-- **Near a volume's faces** the large windows and the noise window see edge replication,
-  not tissue, within about the halo. On the GPU, `K` falls towards zero where two faces
-  meet. Compute on a larger volume than you need.
+- **Texture that fills a window is counted as noise** (above), which overstates ρ. Odd/even half-reconstructions would give the true
+  local noise. On regular or densely packed fibre phantoms the estimate reads 0.94–1.00 of
+  the gradient power where the true noise share is 0.53–0.88, so ρ is 1.3–2× the window
+  chosen with the true noise.
+- **Crossings and isotropic texture get large windows.** At a crossing ρ was about 2.7×
+  the window chosen with the true noise in a phantom; texture with no orientation drives ρ
+  to `rho_max`.
+- **Near a volume's faces** the windows see the volume mirrored, not tissue. The mirror keeps the
+  texture and noise statistics, so ρ there matches the interior, but any structure within about ρ of a face
+  is folded back on itself. Compute on a larger volume than you need where the faces matter.
 - **The noise draw is isotropic within each band**; axis-dependent noise (CT streaks) is
-  not reproduced.
-- **Chunking changes the result statistically:** each tile draws its own noise.
+  not reproduced. Noise that is stronger along some directions than others also biases the
+  directions themselves: at σ near 0.5 they turn toward the direction where the noise is
+  weakest, and a larger ρ does not remove this. In a phantom whose noise had no power
+  along one axis, fibres across that axis read along it (median error 73° at ρ 2, 89° at
+  ρ 16); whitening with the true noise brought the error to 0.4–8°.
+  Estimated from the image, the noise's directional shape is not yet good enough to correct
+  this: texture inflates the estimate, and on real white-matter cores a correction built
+  from it reversed the lean rather than removing it. Check for an orientation
+  preference that weakens as σ grows.
+- **Chunking changes the result slightly:** the noise is drawn by position in the volume,
+  so tiles add the same noise to the same voxels, but each tile's noise windows are cut at
+  its faces.
 - **Bright specks and strong edges get small windows,** and bias is not modelled: the
   rule limits noise only. At a sharp tissue interface the integrated σ also leans to the
   coarse scales, so the tensor reads the interface's orientation; mask the structure to
@@ -212,7 +232,7 @@ Lowering `rho_max` or `noise_window` cuts all three.
 | Function | |
 |---|---|
 | `structure_tensor(volume, sigma, rho, *, truncate=3, gpu=None)` | fixed-scale tensor, (6, Z, Y, X) |
-| `AdaptiveScales(precision_deg=15, truncate=3, rho_max=16, noise_window=128, passes=2, stride=1, sigma_rule="integrate")` | the settings; `passes=1` stops after the first ρ and its σ (about 5x faster, less accurate); `stride=2` or `4` evaluates the larger windows on a lattice and interpolates (about 1.4x faster, maps within 0.01 in log ρ) |
+| `AdaptiveScales(precision_deg=15, truncate=3, rho_max=16, noise_window=128, passes=2, stride=1, sigma_rule="integrate", scale_window=0, scale_window_rule="squares")` | the settings; `passes=1` stops after the first ρ and its σ (about 5x faster, less accurate); `stride=2` or `4` evaluates the larger windows on a lattice and interpolates (about 1.4x faster, ρ within 0.005 in log ρ at the median, 0.08 at the 99th percentile) |
 | `adaptive_structure_tensor(volume, scales=None, *, mask=None, threshold=None, chunk="auto", gpu=None, return_maps=False)` | per-voxel-scale tensor |
 | `scale_maps(volume, scales=None, *, mask=None, threshold=None, chunk="auto", gpu=None)` | `{"sigma", "rho", "noise"}` maps only |
 | `scale_maps_chunk(volume, origin, size, scales=None, *, gpu=None)` | one chunk's maps, read with `scales.halo()` of context |
@@ -231,13 +251,33 @@ such as white matter. Gradients are those of the normalised convolution
 `G*(m·I) / G*(m)`, so the mask's edge is never differentiated; only kept voxels are
 averaged (without renormalising, so windows grow near the edge); outside the mask the
 tensor is zero and the maps NaN, and empty chunks are skipped. The noise spectrum ignores
-the mask; `K` uses the kept voxels. On I74 at 20 µm, more than 40 voxels inside a
-white-matter mask nothing changes; within 5 voxels of its edge an unmasked tensor follows
-the edge's contrast (direction 6° away, median).
+the mask; `K` uses the kept voxels. On I74 at 20 µm (version 0.2.x), more than 40 voxels inside a white-matter mask nothing
+changed; within 5 voxels of its edge an unmasked tensor followed the edge's contrast
+(direction 6° away, median). That core was not recorded; `validation/masking.py` repeats
+the comparison on a core you choose.
 
 ## Tests
 
 ```bash
-pytest -q             # CPU
-pytest -q -m gpu      # CuPy against NumPy
+pip install -e ".[test]"
+pytest -q -m "not gpu"   # CPU; these run on every pull request
+pytest -q -m gpu         # CuPy against NumPy (needs a CUDA device)
 ```
+
+The README's figures and numbers can be reproduced with the scripts in [`validation/`](validation/);
+[`examples/phantom_quickstart.py`](examples/phantom_quickstart.py) runs on a laptop CPU in a few minutes
+without downloads.
+
+## Contributing and support
+
+Questions, bug reports and feature requests: [open an issue](https://github.com/Andrew-Keenlyside/adaptiveST/issues).
+Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) and the
+[code of conduct](CODE_OF_CONDUCT.md). Changes between versions are in [CHANGELOG.md](CHANGELOG.md).
+
+## Citation
+
+If you use adaptiveST, please cite it using the metadata in [CITATION.cff](CITATION.cff)
+(GitHub's "Cite this repository" button gives BibTeX and APA).
+
+Authors: Andrew Keenlyside and Isabella Hezhao (equal contribution), Eric Wanjau, Claire Walsh
+(University College London).

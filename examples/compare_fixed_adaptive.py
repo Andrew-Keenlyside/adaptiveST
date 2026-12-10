@@ -3,6 +3,10 @@
     python examples/compare_fixed_adaptive.py VOLUME.npy [--threshold T] [--sigma 1 --rho 3] [--cpu]
 
 VOLUME is a (Z, Y, X) .npy (or any array np.load returns). Writes compare.png beside it.
+
+Data: no volume ships with the package; this script needs one of your own. To try the method with
+nothing to download, run examples/phantom_quickstart.py (a synthetic phantom on the CPU). The
+public scans used for the README's figures are listed in validation/datasets.toml.
 """
 
 import argparse

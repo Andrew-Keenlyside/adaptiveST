@@ -54,7 +54,8 @@ def test_halo_is_the_chain_plus_the_noise_pooling():
     assert ast.AdaptiveScales().halo() == 94 + 64 + 8
     assert ast.AdaptiveScales.from_dict(SCALES.as_dict()) == SCALES
     old = {"precision_deg": 15.0, "truncate": 3.0, "k_sigma": [0.5], "k": [[1.0]], "noise_window": 0.0}
-    assert ast.AdaptiveScales.from_dict(old) == ast.AdaptiveScales()
+    # Settings saved before 0.7.0 carry no sigma_rule: they ran, and reload as, 0.6.1's "select".
+    assert ast.AdaptiveScales.from_dict(old) == ast.AdaptiveScales(sigma_rule="select")
 
 
 def test_band_edges_cover_the_window_resolution_to_the_corner():
@@ -99,8 +100,102 @@ def test_local_noise_follows_a_step_in_the_noise():
     assert 2.5 < hi / lo < 6.0  # variance ratio 4
 
 
+def test_scale_window_is_off_by_default_and_round_trips():
+    assert ast.AdaptiveScales().scale_window == 0.0 and "scale_window" not in ast.AdaptiveScales().as_dict()
+    sw = ast.AdaptiveScales(**{**SCALES.as_dict(), "scale_window": float(np.sqrt(2)), "scale_window_rule": "larger"})
+    assert ast.AdaptiveScales.from_dict(sw.as_dict()) == sw and sw.halo() == SCALES.halo()
+    sq = ast.AdaptiveScales(**{**SCALES.as_dict(), "scale_window": 1.0})
+    assert sq.scale_window_rule == "squares" and ast.AdaptiveScales.from_dict(sq.as_dict()) == sq
+    assert "scale_window_rule" not in SCALES.as_dict()
+    with pytest.raises(ValueError):
+        ast.AdaptiveScales(scale_window=1.0, scale_window_rule="sum")
+    with pytest.raises(ValueError):
+        ast.AdaptiveScales(sigma_rule="select", scale_window=1.0)
+    with pytest.raises(ValueError):
+        ast.AdaptiveScales(scale_window=-1.0)
+    rho, sig = np.array([2.0, 2.0, 3.0]), np.array([1.0, 2.5, 20.0])
+    np.testing.assert_allclose(ast.scale_window_at(rho, sig, sw), [2.0, 2.5 * np.sqrt(2), 4.0])  # capped at rho_max 4
+    assert ast.scale_window_at(rho, sig, SCALES) is rho
+    np.testing.assert_allclose(ast.scale_window_at(rho, sig, sq), [np.sqrt(5.0), np.sqrt(4.0 + 6.25), 4.0])
+
+
+def test_scale_window_gives_each_scale_its_own_window():
+    """Scale s is averaged over the larger of rho and scale_window * s: the tensor a plain sum gives."""
+    sw = ast.AdaptiveScales(
+        **{**SCALES.as_dict(), "scale_window": float(np.sqrt(2)), "scale_window_rule": "larger", "passes": 1}
+    )
+    vol = _tubes(24, noise=0.2)
+    rho = np.full(vol.shape, 2.0, np.float32)
+    T = ast.tensor_from_scales(vol, rho, rho, sw, gaussian_filter=gaussian_filter, tensor_dtype=np.float32, xp=np)
+    acc, tot = np.zeros((6,) + vol.shape, np.float32), np.zeros(vol.shape, np.float32)
+    for s in sw.sigma_grid:
+        S = ast.structure_tensor(vol, sigma=s, rho=min(max(2.0, np.sqrt(2) * s), sw.rho_max), truncate=sw.truncate, gpu=False)
+        acc += (s * s) * S
+        tot += (s * s) * (S[0] + S[1] + S[2])
+    np.testing.assert_allclose(T, acc / tot, rtol=2e-4, atol=1e-6)
+    # off: every scale over rho, a different tensor; on: sigma is read from the same per-scale windows
+    off = ast.AdaptiveScales(**{**SCALES.as_dict(), "passes": 1})
+    T0 = ast.tensor_from_scales(vol, rho, rho, off, gaussian_filter=gaussian_filter, tensor_dtype=np.float32, xp=np)
+    assert not np.allclose(T, T0, rtol=1e-3)
+    a = ad.sigma_integrated(vol, rho, off, gaussian_filter, np)
+    b = ad.sigma_integrated(vol, rho, sw, gaussian_filter, np)
+    assert a.shape == b.shape == vol.shape and not np.allclose(a, b, rtol=1e-3)
+    S, maps = ast.adaptive_structure_tensor(vol, sw, chunk=None, return_maps=True, gpu=False)
+    assert np.isfinite(S).all() and np.isfinite(maps["sigma"]).all()
+
+
+def test_scale_window_squares_adds_the_scale_to_rho_in_quadrature():
+    """rho 2 and scale 2 at scale_window 1: a window of sqrt(8), exactly a grid rho of the test settings."""
+    sq = ast.AdaptiveScales(**{**SCALES.as_dict(), "scale_window": 1.0, "passes": 1})
+    assert sq.scale_window_rule == "squares" and np.isclose(np.sqrt(8.0), sq.rho_grid[2])
+    vol = _tubes(24, noise=0.2)
+    rho = np.full(vol.shape, 2.0, np.float32)
+    w = ad._scale_weights(rho, 2.0, sq, np)
+    assert set(w) == {2} and np.allclose(w[2], 1.0)
+    # every scale's window exceeds rho, and never the grid's top
+    for s in sq.sigma_grid:
+        win = ast.scale_window_at(2.0, s, sq)
+        assert 2.0 < win <= sq.rho_max
+    S, maps = ast.adaptive_structure_tensor(vol, sq, chunk=None, return_maps=True, gpu=False)
+    off = ast.AdaptiveScales(**{**SCALES.as_dict(), "passes": 1})
+    S0, maps0 = ast.adaptive_structure_tensor(vol, off, chunk=None, return_maps=True, gpu=False)
+    assert np.isfinite(S).all() and not np.allclose(S, S0, rtol=1e-3)
+    np.testing.assert_allclose(maps["rho"], maps0["rho"], rtol=1e-6)  # one pass: the noise test's rho is untouched
+
+
+def test_white_noise_depends_only_on_the_position_in_the_volume():
+    a = ln.white_noise((5, -3, 40), (40, 40, 40))
+    b = ln.white_noise((0, -32, 32), (64, 96, 64))
+    np.testing.assert_array_equal(a, b[5:45, 29:69, 8:48])
+    assert a.dtype == np.float32 and abs(float(b.mean())) < 0.01 and abs(float(b.std()) - 1.0) < 0.01
+    # neighbouring blocks are different draws
+    assert not np.array_equal(b[:32, :32, :32], b[32:, :32, :32])
+
+
+def test_positioned_noise_draw_brings_chunkings_closer(monkeypatch):
+    """Tiles add the same noise to the same voxels; with one draw per tile (0.7.0) rho differs more.
+
+    Mean |log rho| between chunkings: 0.025 positioned against 0.120 per tile. (With the edge-replicated
+    padding used before, rho on this small volume sat at the grid's floor, 1.43 against 1.41, so the
+    chunkings agreed to 0.007 for that reason.)
+    """
+    vol = _tubes(30, noise=0.2)
+
+    def spread():
+        whole = ast.scale_maps(vol, SCALES, chunk=None, gpu=False)["rho"]
+        parts = ast.scale_maps(vol, SCALES, chunk=15, gpu=False)["rho"]
+        return float(np.abs(np.log(parts / whole)).mean())
+
+    positioned = spread()
+    monkeypatch.setattr(
+        ln, "white_noise", lambda origin, shape: np.random.default_rng(ln.SEED).standard_normal(shape, dtype=np.float32)
+    )
+    per_tile = spread()
+    assert positioned < 0.04 and positioned < 0.4 * per_tile
+
+
 def test_adaptive_tensor_agrees_between_chunkings():
-    """The noise and K are window statistics with their own draw per tile: chunkings agree statistically."""
+    """The noise and K are window statistics of each tile, the noise draw follows the volume: chunkings agree closely."""
     vol = _tubes(30, noise=0.2)
     a, ma = ast.adaptive_structure_tensor(vol, SCALES, return_maps=True, gpu=False)
     b, mb = ast.adaptive_structure_tensor(vol, SCALES, chunk=15, return_maps=True, gpu=False)
@@ -231,11 +326,7 @@ def test_more_noise_gives_larger_windows():
 
 
 @pytest.mark.gpu
-@pytest.mark.xfail(
-    reason="K is unreliable where a tile is edge-replicated along two axes (most of this small volume's tile): "
-    "the padded voxels' perturbation factors dominate its ratio of sums, differently on the two backends",
-    strict=False,
-)
+
 def test_gpu_matches_cpu():
     pytest.importorskip("cupy")
     vol = _tubes(30, noise=0.2)
@@ -421,3 +512,55 @@ def test_integrated_sigma_moves_smoothly_as_an_edge_grows():
         assert float(np.median(s[8:16, 8:40, 8:40])) == pytest.approx(0.95, abs=0.1)
     assert np.all(np.diff(band) > 0)
     assert np.max(np.diff(np.log(band))) < 0.5 * np.log(np.sqrt(2))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_zero_tensor_has_an_undefined_direction_without_a_warning(dtype):
+    import warnings
+
+    z = np.zeros(4, dtype)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        s = ad.perturbation_factor(z, z, z, np)
+        S = np.zeros((6, 2, 2, 2), dtype)
+        V = ad._variance_from(S, 1e-3, ad.AdaptiveScales(), gaussian_filter, np)
+    assert np.all(np.isposinf(s))
+    assert np.allclose(V, ad.V_RANDOM)
+    l1, l2, l3 = (np.array([3.0]), np.array([2.0]), np.array([1.0]))
+    assert ad.perturbation_factor(l1, l2, l3, np)[0] == pytest.approx(4 / 4 + 3 / 1)
+
+
+def test_padding_mirrors_the_volume_beyond_its_faces():
+    vol = np.arange(5 * 4 * 3, dtype=np.float32).reshape(5, 4, 3)
+    got = ad._read_padded(vol, (0, 0, 0), (5, 4, 3), 2)
+    assert np.array_equal(got, np.pad(vol, 2, mode="reflect"))
+    long = ad._read_padded(vol, (1, 1, 1), (2, 2, 1), 7)  # halo longer than the volume: repeated mirrors
+    ref = np.pad(vol, 9, mode="reflect")[3:3 + 16, 3:3 + 16, 3:3 + 15]
+    assert np.array_equal(long, ref)
+    inner = ad._read_padded(vol, (2, 1, 1), (1, 2, 1), 1)  # inside: a plain read
+    assert np.array_equal(inner, vol[1:4, 0:4, 0:3])
+
+
+@pytest.mark.gpu
+def test_rho_near_the_volume_faces_matches_the_interior():
+    """Edge-replicated padding read as noise-free: rho fell to under half within half the noise window."""
+    pytest.importorskip("cupy")
+    rng = np.random.default_rng(0)
+    n, d = 160, 4.0
+    u = rng.standard_normal(3)
+    u /= np.linalg.norm(u)
+    e1 = np.cross(u, [1.0, 0.0, 0.0] if abs(u[0]) < 0.9 else [0.0, 1.0, 0.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(u, e1)
+    z, y, x = (np.arange(n, dtype=np.float32) - n / 2 for _ in range(3))
+    Z, Y, X = z[:, None, None], y[None, :, None], x[None, None, :]
+    a, b = e1[0] * Z + e1[1] * Y + e1[2] * X, e2[0] * Z + e2[1] * Y + e2[2] * X
+    r = np.hypot(a - 2 * d * np.round(a / (2 * d)), b - 2 * d * np.round(b / (2 * d)))
+    vol = (np.clip(d / 2 - r + 0.5, 0, 1) + rng.normal(0, 0.5, (n, n, n))).astype(np.float32)
+    sc = ast.AdaptiveScales(rho_max=8, noise_window=64, passes=1)
+    rho = np.asarray(ast.scale_maps(vol, sc, chunk=n, gpu=True)["rho"])
+    zz, yy, xx = np.indices(rho.shape)
+    dist = np.minimum.reduce([zz, yy, xx, n - 1 - zz, n - 1 - yy, n - 1 - xx])
+    centre = np.median(rho[dist >= n // 2 - 8])
+    for lo in (0, 8, 16, 24):
+        assert np.median(rho[(dist >= lo) & (dist < lo + 8)]) / centre > 0.9

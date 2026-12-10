@@ -1,0 +1,28 @@
+{
+ "key": "mouse_1p7um",
+ "um": 1.708,
+ "centre": [
+  5440,
+  3296,
+  2240
+ ],
+ "sigma_mean": 1.2912088632583618,
+ "rho_mean": 5.053989887237549,
+ "noise_p5": 0.602825939655304,
+ "noise_p95": 0.8083202838897705,
+ "rho_median": 4.731068134307861,
+ "rho_p10": 2.753716468811035,
+ "rho_p90": 7.781834602355957,
+ "sigma_median": 1.286665439605713,
+ "rho_at_max": 0.0,
+ "seconds": 50,
+ "adaptivest": "0.7.0",
+ "settings": {
+  "precision_deg": 15.0,
+  "truncate": 3.0,
+  "rho_max": 16.0,
+  "noise_window": 128.0,
+  "passes": 2,
+  "sigma_rule": "integrate"
+ }
+}

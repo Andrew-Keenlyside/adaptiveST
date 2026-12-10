@@ -10,7 +10,12 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
-authors = [{ name = "Andrew Keenlyside" }]
+authors = [
+    { name = "Andrew Keenlyside" },
+    { name = "Isabella Hezhao" },
+    { name = "Eric Wanjau" },
+    { name = "Claire Walsh" },
+]
 keywords = ["structure tensor", "orientation", "tractography", "microscopy", "x-ray tomography", "cupy"]
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -25,10 +30,12 @@ dependencies = ["numpy>=1.24", "scipy>=1.10"]
 Homepage = "https://github.com/Andrew-Keenlyside/adaptiveST"
 Source = "https://github.com/Andrew-Keenlyside/adaptiveST"
 Issues = "https://github.com/Andrew-Keenlyside/adaptiveST/issues"
+Documentation = "https://andrew-keenlyside.github.io/adaptiveST/"
 
 [project.optional-dependencies]
 gpu = ["cupy-cuda12x"]
 test = ["pytest"]
+docs = ["mkdocs>=1.6,<2", "mkdocs-material>=9.5", "mkdocstrings[python]>=0.27", "ruff"]
 
 [tool.setuptools]
 packages = ["adaptivest"]

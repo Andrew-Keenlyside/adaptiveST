@@ -33,6 +33,11 @@ grid ``s``.
   ``sigma(x)`` is the R-weighted geometric mean of ``s``. A choice between two
   peaks of ``R`` flips where they trade places, which drew sharp edges in the
   sigma map inside textured tissue; a weighted sum moves continuously.
+  With ``scale_window`` above 0 (off by default) each scale has its own window,
+  ``sqrt(rho(x)^2 + (scale_window * s)^2)`` (or, ``scale_window_rule="larger"``, the larger of the
+  two terms): a derivative scale is never averaged over less than that multiple of itself, so a
+  window holds the structure it reads (``rho(x)`` alone is the noise test's window and can be
+  smaller than the coarse scales that carry the weight).
 - ``sigma_rule="select"`` (0.6.1): ``sigma(x)`` is where ``R`` first stops
   rising over ``s``: its first peak, or its first shoulder (a positive local
   minimum of the slope in ``log s``); the flattest slope where there is
@@ -45,9 +50,10 @@ smoothing); ``sigma`` over that ``rho``; ``rho`` again at ``sigma(x)`` (``V``
 blended between the grid sigmas). :func:`adaptivest.eigen` reads FA and the
 direction from the tensor as from a fixed one.
 
-**Chunking** changes the result only statistically: the scale search and the
-blend are local filters inside the halo, but the noise and ``K`` are window
-statistics each tile measures from its own context and its own noise draw.
+**Chunking** changes the result slightly: the scale search and the blend are
+local filters inside the halo, but the noise and ``K`` are window statistics
+each tile measures from its own context. The noise layer itself is drawn by
+position in the volume, so tiles add the same noise to the same voxels.
 """
 
 from __future__ import annotations
@@ -69,6 +75,8 @@ V_SMOOTH = 2.0
 RHO_SMOOTH = 2.0
 #: How the derivative scale enters the tensor (:attr:`AdaptiveScales.sigma_rule`).
 SIGMA_RULES = ("integrate", "select")
+#: How rho(x) and a derivative scale combine into that scale's window (:attr:`AdaptiveScales.scale_window_rule`).
+SCALE_WINDOW_RULES = ("squares", "larger")
 #: E[theta^2] of a random axis against a fixed one: no prediction is worse.
 V_RANDOM = math.pi - 2.0
 #: Default target angular precision (degrees).
@@ -96,24 +104,56 @@ def log_grid(lo: float, hi: float, ratio: float = SQRT2) -> tuple:
 
 
 def rho_grid(rho_max: float) -> tuple:
+    """The integration scales the rho search tries (voxels): :data:`RHO_MIN` to *rho_max*, log-spaced.
+
+    Parameters
+    ----------
+    rho_max : float
+        The largest window (voxels), :attr:`AdaptiveScales.rho_max`.
+
+    Returns
+    -------
+    tuple of float
+        The grid, both ends included, at steps of a ratio of at most sqrt(2).
+    """
     return log_grid(RHO_MIN, rho_max)
 
 
 def sigma_grid(rho_max: float) -> tuple:
+    """The derivative scales (voxels): :data:`SIGMA0` to ``rho_max / sqrt(2)``, log-spaced.
+
+    Parameters
+    ----------
+    rho_max : float
+        The largest window (voxels), :attr:`AdaptiveScales.rho_max`.
+
+    Returns
+    -------
+    tuple of float
+        The grid, both ends included, at steps of a ratio of at most sqrt(2).
+    """
     return log_grid(SIGMA0, max(SIGMA0, float(rho_max) / SQRT2))
 
 
 @dataclass(frozen=True)
 class AdaptiveScales:
-    """The per-run settings: the precision target, the Gaussian truncation, the grids' top and the noise window."""
+    """The per-run settings: the precision target, the Gaussian truncation, the grids' top and the noise window.
 
+    A frozen dataclass: give any of the attributes below as keyword arguments, e.g.
+    ``AdaptiveScales(precision_deg=10, rho_max=16)``; an invalid value raises ValueError.
+    :meth:`as_dict` and :meth:`from_dict` save and restore the settings.
+    """
+
+    #: Target angular s.d. (degrees) of each direction under the image's noise; smaller gives larger windows.
     precision_deg: float = PRECISION_DEG
+    #: Gaussian kernel radius in s.d.
     truncate: float = 3.0
+    #: Largest window (voxels); also sets sigma's range, the halo and much of the cost.
     rho_max: float = RHO_MAX
     #: Width (voxels) of the window the noise and ``K`` are measured in at each voxel.
     noise_window: float = NOISE_WINDOW
     #: Passes of the rho search: 2, rho at SIGMA0, sigma over it, rho again at sigma(x); 1, the first rho
-    #: and the sigma over it (about 4 times faster; directions in tissue move by a median 0.5 degrees).
+    #: and the sigma over it (about 5 times faster; directions in tissue move by a median 0.5 degrees).
     passes: int = 2
     #: Lattice step (1, 2 or 4 voxels) the scale searches evaluate the larger windows on, as ``K`` does:
     #: the tensor, its variance and the windowed energies at a window of 2.8 voxels or more are computed
@@ -127,6 +167,19 @@ class AdaptiveScales:
     #: the second rho. "select" (0.6.1): sigma(x) is R's first peak or shoulder and the tensor is blended
     #: at the neighbouring grid sigma only.
     sigma_rule: str = "integrate"
+    #: The smallest window a derivative scale is averaged over, as a multiple of that scale. With a
+    #: value above 0, derivative scale ``s`` has its own window (at most ``rho_max``), built from
+    #: ``rho(x)`` and ``scale_window * s`` as :attr:`scale_window_rule` says, both in the integrated
+    #: tensor and in the windowed energies sigma is read from. ``rho(x)`` itself, the window the
+    #: noise test asks for, is found as before. 0 (the default): every scale is averaged over
+    #: ``rho(x)``. Needs ``sigma_rule="integrate"``.
+    scale_window: float = 0.0
+    #: How the window of scale ``s`` is built when ``scale_window`` is above 0. "squares" (the
+    #: default): ``sqrt(rho(x)^2 + (scale_window * s)^2)``, a Gaussian of width rho(x) followed by one
+    #: of width ``scale_window * s``; the window never falls below ``scale_window * s`` and keeps
+    #: rho(x)'s own variation everywhere. "larger": the larger of ``rho(x)`` and ``scale_window * s``;
+    #: where the scale's term wins, rho(x) no longer affects the window.
+    scale_window_rule: str = "squares"
 
     def __post_init__(self):
         if self.passes not in (1, 2):
@@ -135,13 +188,21 @@ class AdaptiveScales:
             raise ValueError(f"stride must be 1, 2 or 4, got {self.stride!r}")
         if self.sigma_rule not in SIGMA_RULES:
             raise ValueError(f"sigma_rule must be one of {SIGMA_RULES}, got {self.sigma_rule!r}")
+        if not float(self.scale_window) >= 0.0:
+            raise ValueError(f"scale_window must be 0 or more, got {self.scale_window!r}")
+        if self.scale_window > 0.0 and self.sigma_rule != "integrate":
+            raise ValueError('scale_window needs sigma_rule="integrate"')
+        if self.scale_window_rule not in SCALE_WINDOW_RULES:
+            raise ValueError(f"scale_window_rule must be one of {SCALE_WINDOW_RULES}, got {self.scale_window_rule!r}")
 
     @property
     def rho_grid(self) -> tuple:
+        """The integration scales searched (voxels): :func:`rho_grid` at :attr:`rho_max`."""
         return rho_grid(self.rho_max)
 
     @property
     def sigma_grid(self) -> tuple:
+        """The derivative scales (voxels): :func:`sigma_grid` at :attr:`rho_max`."""
         return sigma_grid(self.rho_max)
 
     def halo(self) -> int:
@@ -159,15 +220,37 @@ class AdaptiveScales:
         return sig, (self.halo() - _radius(sig, self.truncate)) / float(self.truncate)
 
     def as_dict(self) -> dict:
+        """The settings as a plain dict (for JSON or a hash), read back by :meth:`from_dict`.
+
+        ``stride`` at 1, ``scale_window`` at 0 (with its rule) and ``sigma_rule="select"`` are left
+        out, so settings that earlier versions could save give the same dict as they did then.
+        """
         d = asdict(self)
         if d["stride"] == 1:
             del d["stride"]  # the default leaves the settings (and their hashes) as they were
         if d["sigma_rule"] == "select":
             del d["sigma_rule"]  # 0.6.1's rule: its settings (and their hashes) as they were
+        if not d["scale_window"]:
+            del d["scale_window"]  # the default leaves the settings (and their hashes) as they were
+            del d["scale_window_rule"]  # no window of its own: the rule changes nothing
         return d
 
     @classmethod
     def from_dict(cls, d: dict | AdaptiveScales | None) -> AdaptiveScales | None:
+        """Settings from a dict of :meth:`as_dict`; an :class:`AdaptiveScales` or None comes back as it is.
+
+        A missing key takes its default, except ``sigma_rule``: settings saved before 0.7.0 carry no
+        rule, ran with "select", and load as "select".
+
+        Parameters
+        ----------
+        d : dict, AdaptiveScales or None
+            The saved settings.
+
+        Returns
+        -------
+        AdaptiveScales or None
+        """
         if d is None or isinstance(d, AdaptiveScales):
             return d
         return cls(
@@ -179,6 +262,8 @@ class AdaptiveScales:
             stride=int(d.get("stride", 1)),
             # Settings saved before 0.7.0 carry no rule: they ran (and reproduce with) "select".
             sigma_rule=str(d.get("sigma_rule", "select")),
+            scale_window=float(d.get("scale_window") or 0.0),
+            scale_window_rule=str(d.get("scale_window_rule", "squares")),
         )
 
 
@@ -279,9 +364,18 @@ def eigvals_sym3(S, xp):
 
 
 def perturbation_factor(l1, l2, l3, xp):
-    """``S = (l1 + l3)/(l1 - l3)^2 + (l2 + l3)/(l2 - l3)^2``: small where the smallest eigenvector is well determined."""
-    eps = 1e-12 * xp.maximum(xp.abs(l1), 1e-300)
-    return (l1 + l3) / xp.maximum(l1 - l3, eps) ** 2 + (l2 + l3) / xp.maximum(l2 - l3, eps) ** 2
+    """``S = (l1 + l3)/(l1 - l3)^2 + (l2 + l3)/(l2 - l3)^2``: small where the smallest eigenvector is well determined.
+
+    Where the tensor is zero (``l1 == 0``: a flat region, such as constant padding) the direction is
+    undefined and ``S`` is ``+inf``; callers treat a non-finite ``S`` as a random direction. The
+    eigenvalues are taken in float64, so the gap's floor ``1e-12 * |l1|`` does not underflow when squared.
+    """
+    l1, l2, l3 = (xp.asarray(a, dtype=xp.float64) for a in (l1, l2, l3))
+    scale = xp.abs(l1)
+    flat = ~(scale > 0)  # also where l1 is NaN
+    eps = xp.where(flat, 1.0, 1e-12 * scale)
+    s = (l1 + l3) / xp.maximum(l1 - l3, eps) ** 2 + (l2 + l3) / xp.maximum(l2 - l3, eps) ** 2
+    return xp.where(flat, xp.inf, s)
 
 
 def _log_weights(x, grid, xp):
@@ -299,6 +393,55 @@ def _log_weights(x, grid, xp):
             if bool(w.any()):
                 out[j] = out[j] + w if j in out else w
     return out
+
+
+def _scale_weights(rho, s, scales, xp, base=None):
+    """Weights over the rho grid of the window derivative scale *s* is averaged over at each voxel:
+    ``rho`` itself, or with ``scales.scale_window`` the window :attr:`AdaptiveScales.scale_window_rule`
+    builds from ``rho`` and ``scale_window * s`` (the grid's ends clamp it).
+
+    *base*, the weights of *rho* alone, is returned where the scale's own window is rho everywhere
+    (so the common weights are computed once). A NaN rho stays NaN.
+    """
+    grid = scales.rho_grid
+    lo = min(float(scales.scale_window) * float(s), max(grid))
+    if lo <= 0.0 or (scales.scale_window_rule == "larger" and lo <= min(grid)):
+        return _log_weights(rho, grid, xp) if base is None else base
+    if scales.scale_window_rule == "larger":
+        win = xp.maximum(rho, rho.dtype.type(lo))
+    else:
+        win = xp.sqrt(rho * rho + rho.dtype.type(lo * lo))
+    return _log_weights(win, grid, xp)
+
+
+def scale_window_at(rho, sigma, scales: "AdaptiveScales"):
+    """The window (voxels) a derivative scale equal to *sigma* is averaged over where the noise window
+    is *rho*: ``sqrt(rho^2 + (scale_window * sigma)^2)`` or the larger of ``rho`` and ``scale_window *
+    sigma`` (:attr:`AdaptiveScales.scale_window_rule`), at most ``rho_max``; *rho* when ``scale_window``
+    is 0. Arrays or numbers; one number per voxel for what is otherwise a window per scale.
+
+    Parameters
+    ----------
+    rho : float or array_like
+        The noise test's window rho(x) (voxels).
+    sigma : float or array_like
+        The derivative scale (voxels).
+    scales : AdaptiveScales
+        The settings: ``scale_window``, ``scale_window_rule`` and ``rho_max``.
+
+    Returns
+    -------
+    float or numpy.ndarray
+        The window (voxels).
+    """
+    f = float(scales.scale_window)
+    if f <= 0.0:
+        return rho
+    if scales.scale_window_rule == "larger":
+        win = np.maximum(rho, f * sigma)
+    else:
+        win = np.sqrt(np.square(rho) + np.square(f * sigma))
+    return np.minimum(win, float(scales.rho_max))
 
 
 def smallest_eigvec(S, l3, xp):
@@ -350,7 +493,8 @@ __device__ __forceinline__ double nmax(double a, double b) {  // numpy's maximum
     return (a > b || isnan(a)) ? a : b;
 }
 __device__ __forceinline__ double pfactor(double l1, double l2, double l3) {
-    double eps = 1e-12 * nmax(fabs(l1), 1e-300);
+    if (!(fabs(l1) > 0.0)) return __longlong_as_double(0x7ff0000000000000LL);  // +inf: zero tensor (or NaN): direction undefined
+    double eps = 1e-12 * fabs(l1);
     double d1 = nmax(l1 - l3, eps), d2 = nmax(l2 - l3, eps);
     return (l1 + l3) / pow(d1, 2.0) + (l2 + l3) / pow(d2, 2.0);
 }
@@ -495,9 +639,11 @@ def _variance_from(S, kk, scales, gaussian_filter, xp, smooth=V_SMOOTH):
     for z in range(0, V.shape[0], SLAB):
         sl = slice(z, z + SLAB)
         l1, l2, l3 = eigvals_sym3(S[:, sl], xp)
-        v = xp.clip((kk[sl] if per_voxel else kk) * perturbation_factor(l1, l2, l3, xp), 1e-8, V_RANDOM)
-        V[sl] = xp.where(xp.isfinite(v), v, V_RANDOM)
-        del l1, l2, l3, v
+        s = perturbation_factor(l1, l2, l3, xp)
+        fin = xp.isfinite(s)  # an undefined direction (S = inf) is a random one
+        v = xp.clip((kk[sl] if per_voxel else kk) * xp.where(fin, s, 0.0), 1e-8, V_RANDOM)
+        V[sl] = xp.where(fin & xp.isfinite(v), v, V_RANDOM)
+        del l1, l2, l3, v, s, fin
     del S
     return gaussian_filter(V, smooth, mode="nearest", truncate=scales.truncate)
 
@@ -702,14 +848,17 @@ def sigma_integrated(block, rho, scales: AdaptiveScales, gaussian_filter, xp, *,
 
     The tensor itself is integrated over every grid sigma (:func:`tensor_from_scales`); this mean is the
     scale the second rho is measured at and the ``sigma`` map. Every scale is read, so *early_stop* and
-    *focus* (kept for the call signature of :func:`sigma_map`) change nothing.
+    *focus* (kept for the call signature of :func:`sigma_map`) change nothing. With
+    ``scales.scale_window`` each scale's energy is averaged over that scale's own window
+    (:attr:`AdaptiveScales.scale_window_rule`).
     """
     t = scales.truncate
     grid = scales.sigma_grid
-    wr = _log_weights(rho, scales.rho_grid, xp)
+    wr0 = _log_weights(rho, scales.rho_grid, xp)
     fused = _fused(xp)
     num = den = None
     for s in grid:
+        wr = _scale_weights(rho, s, scales, xp, wr0)  # this scale's own window (scale_window)
         gz, gy, gx = _gradients(block, s, t, gaussian_filter, xp, support)
         if fused:
             E = _ew("energy")(gz, gy, gx, np.float32(s * s))
@@ -864,8 +1013,14 @@ def scale_maps(
     return sig, rho
 
 
-def tile_scales(tile, scales: AdaptiveScales, gaussian_filter, xp, *, margin: int = 0, support=None):
+def tile_scales(
+    tile, scales: AdaptiveScales, gaussian_filter, xp, *, margin: int = 0, support=None, origin=None
+):
     """The noise and the scale maps of a padded tile.
+
+    *origin* is the position in the volume of the tile's first voxel (its
+    margin included); given, the noise layer is drawn by position in the
+    volume, so tiles that overlap add the same noise to the same voxels.
 
     Returns ``(block, support, margin, sigma, rho, noise)``: *tile* without the
     noise window's pooling reach (up to *margin*), its support, the margin left,
@@ -875,7 +1030,7 @@ def tile_scales(tile, scales: AdaptiveScales, gaussian_filter, xp, *, margin: in
     from .local_noise import KMaps, LocalNoise, pool_reach
 
     tile = xp.asarray(tile, dtype=xp.float32)
-    ln = LocalNoise(tile, scales.rho_max, scales.noise_window, gaussian_filter, xp)
+    ln = LocalNoise(tile, scales.rho_max, scales.noise_window, gaussian_filter, xp, origin=origin)
     noisy = tile + ln.layer()
     share = ln.share()
     del ln
@@ -961,7 +1116,18 @@ def _at_least_f32(a, xp):
 
 def blend_halo(scales: AdaptiveScales) -> int:
     """Voxels of context :func:`tensor_from_scales` reads: the largest grid sigma's gradients over the
-    largest grid rho's window (the scale search is not redone, so far less than :meth:`AdaptiveScales.halo`)."""
+    largest grid rho's window (the scale search is not redone, so far less than :meth:`AdaptiveScales.halo`).
+
+    Parameters
+    ----------
+    scales : AdaptiveScales
+        The settings.
+
+    Returns
+    -------
+    int
+        The margin (voxels) :func:`tensor_from_scales` needs on every side: 82 at the defaults.
+    """
     t = scales.truncate
     return _radius(max(scales.sigma_grid), t) + _radius(max(scales.rho_grid), t)
 
@@ -970,18 +1136,24 @@ def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, 
     """``sigma_rule="integrate"``: ``sum_s s^2 S(s, rho(x)) / sum_s s^2 tr S(s, rho(x))`` over every grid
     sigma, each ``S`` blended between the neighbouring grid rho. A scale's share of the result is its share
     of the windowed Lindeberg response ``R(s) = s^2 tr S(s, rho)``, and its direction enters trace-
-    normalised. *sigma* is not used except that a NaN there, as in rho, gives a zero tensor."""
+    normalised. *sigma* is not used except that a NaN there, as in rho, gives a zero tensor. With
+    ``scales.scale_window`` scale ``s`` has its own window (:attr:`AdaptiveScales.scale_window_rule`)."""
     t = scales.truncate
     rho = _at_least_f32(xp.asarray(rho), xp)
     ok = xp.isfinite(rho) & xp.isfinite(_at_least_f32(xp.asarray(sigma), xp))
-    wr = _log_weights(xp.where(ok, rho, xp.nan), scales.rho_grid, xp)
-    pairs = [(k, w) for k, w in wr.items() if bool(w.any())]
+    rho = xp.where(ok, rho, xp.nan)
+    wr0 = _log_weights(rho, scales.rho_grid, xp)
     core = tuple(s.stop - s.start for s in inner)
     acc = xp.zeros((6,) + core, dtype=xp.float32)
     tot = xp.zeros(core, dtype=xp.float32)
-    if pairs:
-        reach = max(_radius(scales.rho_grid[k], t) for k, _ in pairs)
+    if bool(ok.any()):
         for s in scales.sigma_grid:
+            # This scale's own window: rho(x), or with scale_window the window scale_window_rule builds.
+            wr = _scale_weights(rho, s, scales, xp, wr0)
+            pairs = [(k, w) for k, w in wr.items() if bool(w.any())]
+            if not pairs:
+                continue
+            reach = max(_radius(scales.rho_grid[k], t) for k, _ in pairs)
             crop = _grow(_grow(inner, reach, shape), _radius(s, t), shape)
             sup = None if support is None else support[crop]
             grads = _gradients(block[crop], s, t, gaussian_filter, xp, sup)
@@ -1019,7 +1191,7 @@ def tensor_from_scales(
     margin: int = 0,
     support=None,
 ):
-    """``S`` (6, *block.shape) at *tensor_dtype* from given scale maps: the blend step alone.
+    """``S`` ``(6, *block.shape)`` at *tensor_dtype* from given scale maps: the blend step alone.
 
     *sigma* and *rho* (voxels) cover *block* without *margin* on every side;
     the tensor is computed there (zero in the margin). Under
@@ -1028,7 +1200,41 @@ def tensor_from_scales(
     trace-normalised tensors at the neighbouring grid ``(sigma, rho)``
     bilinearly in ``(log sigma, log rho)``. A NaN scale gives a zero tensor.
     *margin* of at least :func:`blend_halo` gives the same tensor as a whole
-    volume would. *support* is as for :func:`adaptive_tensor_block`.
+    volume would.
+
+    Parameters
+    ----------
+    block : array
+        The image, indexed (z, y, x): the maps' region plus *margin* voxels on every side
+        (a numpy or a cupy array).
+    sigma, rho : array_like
+        The scale maps (voxels), as from :func:`scale_maps_chunk`; *block*'s shape without
+        *margin* on every side. Stored maps may be float16.
+    scales : AdaptiveScales
+        The settings the maps were computed with.
+    gaussian_filter : callable
+        ``scipy.ndimage.gaussian_filter`` for a numpy *block*, ``cupyx.scipy.ndimage.gaussian_filter``
+        for a cupy one.
+    tensor_dtype : dtype
+        The returned tensor's dtype, e.g. ``numpy.float32``.
+    xp : module, optional
+        ``numpy`` or ``cupy``; by default the module of *block*.
+    margin : int
+        Voxels of context on every side of *block*.
+    support : array, optional
+        0/1 of *block*'s shape: every gradient and every average sees only the supported
+        voxels (a mask, as in :func:`adaptive_structure_tensor`).
+
+    Returns
+    -------
+    array
+        ``(6, *block.shape)`` at *tensor_dtype*, an *xp* array in the order of
+        :data:`COMPONENTS`; zero in the margin.
+
+    Raises
+    ------
+    ValueError
+        If the maps' shape is not *block*'s without *margin*.
     """
     xp = _xp_of(block) if xp is None else xp
     t = scales.truncate
@@ -1083,6 +1289,7 @@ def adaptive_tensor_block(
     maps=None,
     margin: int = 0,
     support=None,
+    origin=None,
 ):
     """``S`` (6, *block.shape) at *tensor_dtype*: the tensor at each voxel's own (sigma, rho), blended.
 
@@ -1091,12 +1298,13 @@ def adaptive_tensor_block(
     context only: the tensor is computed for the block without it (zero there),
     each (sigma, rho) pair only where that part uses it. *support* (0/1, the
     block's shape) restricts every gradient and every average to the supported
-    voxels: the tensor sees only their intensities.
+    voxels: the tensor sees only their intensities. *origin* is the position
+    in the volume of the block's first voxel (see :func:`tile_scales`).
     """
     xp = _xp_of(block) if xp is None else xp
     full = tuple(int(n) for n in block.shape)
     block, support, m, sig, rho, share = tile_scales(
-        block, scales, gaussian_filter, xp, margin=margin, support=support
+        block, scales, gaussian_filter, xp, margin=margin, support=support, origin=origin
     )
     off = (full[0] - block.shape[0]) // 2
     shape = tuple(int(n) for n in block.shape)
@@ -1132,14 +1340,33 @@ def adaptive_tensor_block(
 # ---------------------------------------------------------------------------
 
 
+def _mirror_index(lo: int, hi: int, n: int) -> np.ndarray:
+    """Indices into ``[0, n)`` for positions ``lo..hi-1``, mirrored about the first and last voxels' centres."""
+    i = np.arange(lo, hi)
+    if n == 1:
+        return np.zeros_like(i)
+    p = 2 * (n - 1)
+    i = np.mod(i, p)
+    return np.where(i < n, i, p - i)
+
+
 def _read_padded(volume, origin, size, halo):
-    """The region ``[origin - halo, origin + size + halo)`` of *volume*, edge-replicated outside it, float32."""
+    """The region ``[origin - halo, origin + size + halo)`` of *volume*, float32, mirrored beyond its faces.
+
+    Beyond a face the volume is reflected about the face voxel (``numpy.pad`` mode "reflect", repeated
+    for halos longer than the volume). A mirror keeps the image's texture and noise statistics; a
+    replicated edge voxel is a slab with no variation across the face, which the minimum-statistics
+    noise estimate read as noise-free, so rho came out low within about half the noise window of
+    every face.
+    """
     shape = np.asarray(volume.shape)
     lo, hi = np.asarray(origin) - halo, np.asarray(origin) + np.asarray(size) + halo
-    clo, chi = np.maximum(lo, 0), np.minimum(hi, shape)
-    a = np.asarray(volume[tuple(slice(int(x), int(y)) for x, y in zip(clo, chi))], np.float32)
-    pad = [(int(c - lo_), int(hi_ - d)) for c, lo_, hi_, d in zip(clo, lo, hi, chi)]
-    return np.pad(a, pad, mode="edge") if any(p != (0, 0) for p in pad) else a
+    if np.all(lo >= 0) and np.all(hi <= shape):
+        return np.asarray(volume[tuple(slice(int(x), int(y)) for x, y in zip(lo, hi))], np.float32)
+    idx = [_mirror_index(int(a), int(b), int(n)) for a, b, n in zip(lo, hi, shape)]
+    box = tuple(slice(int(i.min()), int(i.max()) + 1) for i in idx)
+    a = np.asarray(volume[box], np.float32)
+    return a[np.ix_(*[i - int(i.min()) for i in idx])]
 
 
 #: Peak device bytes per voxel of a padded tile (measured: 76-93 at rho_max 16 on cupy, chunks 64-128), for "auto".
@@ -1160,7 +1387,26 @@ def _free_bytes(xp) -> int:
 
 def auto_chunk(shape, scales: AdaptiveScales, xp) -> int | None:
     """The largest chunk (a multiple of 32, at least 32) whose padded tile fits in free memory;
-    None when the whole volume fits as one tile."""
+    None when the whole volume fits as one tile.
+
+    The free memory is the device's free memory plus cupy's cached pool on the GPU, or half of
+    the available RAM on the CPU. The plan uses 0.9 of it, at 100 bytes per voxel of the
+    padded tile: the chunk with :meth:`AdaptiveScales.halo` on every side.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        The volume's shape (z, y, x).
+    scales : AdaptiveScales
+        The settings; their halo pads each chunk.
+    xp : module
+        ``numpy`` (plan for the CPU) or ``cupy`` (plan for the current GPU).
+
+    Returns
+    -------
+    int or None
+        The chunk side (voxels), or None for one tile.
+    """
     H = scales.halo()
     tile = int((MEMORY_FRACTION * _free_bytes(xp) / BYTES_PER_TILE_VOXEL) ** (1.0 / 3.0))
     if all(n + 2 * H <= tile for n in shape):
@@ -1238,6 +1484,32 @@ def adaptive_structure_tensor(
     replication. *return_maps* also returns ``{"sigma", "rho", "noise"}``: the
     scales in voxels, and the noise's share of the gradient power at sigma 0.5.
     Runs on the GPU (cupy) when there is one; *gpu* False forces the CPU.
+
+    Parameters
+    ----------
+    volume : array_like
+        The image, indexed (z, y, x): a numpy array, or anything sliced like one (a
+        zarr array, a memmap). Only one padded chunk is read at a time.
+    scales : AdaptiveScales, optional
+        The settings; their defaults when None.
+    mask : array_like, optional
+        Nonzero to keep; the volume's shape.
+    threshold : float, optional
+        Keep ``volume > threshold`` (when there is no *mask*).
+    chunk : int, "auto" or None
+        Voxels per side of a chunk.
+    gpu : bool or None
+        None: the GPU when cupy sees one, else the CPU. True: the GPU. False: the CPU.
+    return_maps : bool
+        Also return the maps.
+
+    Returns
+    -------
+    S : numpy.ndarray
+        ``(6, Z, Y, X)`` float32 in the order of :data:`COMPONENTS`.
+    maps : dict of numpy.ndarray
+        With *return_maps* only: ``sigma``, ``rho`` and ``noise``, each ``(Z, Y, X)``
+        float32, NaN outside the mask.
     """
     from .tensor import backend
 
@@ -1267,6 +1539,7 @@ def adaptive_structure_tensor(
                 maps=got,
                 margin=H,
                 support=_support(mask, threshold, pad, origin, size, H, xp),
+                origin=tuple(int(o) - H for o in origin),
             )
             core = tuple(slice(H, H + n) for n in size)
             Sc = St[(slice(None), *core)]
@@ -1299,11 +1572,37 @@ def scale_maps_chunk(
     """``{"sigma", "rho", "noise"}`` (host float32, shape *size*) for the chunk of *volume* at *origin*.
 
     The chunk is read with :meth:`AdaptiveScales.halo` of context (edge
-    replicated outside the volume), so any chunking of a volume gives the same
-    maps up to each chunk's own noise draw. *support_mask* / *threshold* are
+    replicated outside the volume) and its noise layer is drawn by position in
+    the volume, so any chunking of a volume gives closely agreeing maps (not
+    identical: the noise windows are cut at each tile's faces). *support_mask* / *threshold* are
     *mask* / *threshold* of :func:`adaptive_structure_tensor` (the gradients
     and averages see only the kept voxels); the maps are not masked here.
     *backend*, ``(xp, gaussian_filter)``, overrides *gpu*.
+
+    Parameters
+    ----------
+    volume : array_like
+        The whole image, indexed (z, y, x); only the chunk and its halo are read.
+    origin : tuple of int
+        The chunk's first voxel (z, y, x) in *volume*.
+    size : tuple of int
+        The chunk's shape (z, y, x).
+    scales : AdaptiveScales, optional
+        The settings; their defaults when None.
+    support_mask : array_like, optional
+        Nonzero to keep; the volume's shape.
+    threshold : float, optional
+        Keep ``volume > threshold`` (when there is no *support_mask*).
+    gpu : bool or None
+        None: the GPU when cupy sees one, else the CPU. True: the GPU. False: the CPU.
+    backend : tuple, optional
+        ``(xp, gaussian_filter)``: the array module (numpy or cupy) and its Gaussian filter.
+
+    Returns
+    -------
+    dict of numpy.ndarray
+        ``sigma`` and ``rho`` (voxels) and ``noise`` (the noise's share of the gradient
+        power at sigma 0.5), each of shape *size*, float32.
     """
     from .tensor import backend as _backend
 
@@ -1314,7 +1613,13 @@ def scale_maps_chunk(
     size = tuple(int(n) for n in size)
     pad = xp.asarray(_read_padded(volume, origin, size, H))
     _, _, m, sig, rho, share = tile_scales(
-        pad, scales, gf, xp, margin=H, support=_support(support_mask, threshold, pad, origin, size, H, xp)
+        pad,
+        scales,
+        gf,
+        xp,
+        margin=H,
+        support=_support(support_mask, threshold, pad, origin, size, H, xp),
+        origin=tuple(o - H for o in origin),
     )
     core = tuple(slice(m, m + n) for n in size)
     out = {}
@@ -1335,7 +1640,34 @@ def scale_maps_volume(
     chunk: int | str | None = "auto",
     gpu: bool | None = None,
 ) -> dict:
-    """``{"sigma", "rho", "noise"}`` over *volume*, without the tensor (see :func:`adaptive_structure_tensor`)."""
+    """``{"sigma", "rho", "noise"}`` over *volume*, without the tensor (see :func:`adaptive_structure_tensor`).
+
+    Exported as ``adaptivest.scale_maps``. The chunks, the halo and the mask work as in
+    :func:`adaptive_structure_tensor`.
+
+    Parameters
+    ----------
+    volume : array_like
+        The image, indexed (z, y, x): a numpy array, or anything sliced like one (a
+        zarr array, a memmap).
+    scales : AdaptiveScales, optional
+        The settings; their defaults when None.
+    mask : array_like, optional
+        Nonzero to keep; the volume's shape.
+    threshold : float, optional
+        Keep ``volume > threshold`` (when there is no *mask*).
+    chunk : int, "auto" or None
+        Voxels per side of a chunk: ``"auto"`` takes the largest that fits the free memory,
+        None computes the volume in one piece.
+    gpu : bool or None
+        None: the GPU when cupy sees one, else the CPU. True: the GPU. False: the CPU.
+
+    Returns
+    -------
+    dict of numpy.ndarray
+        ``sigma`` and ``rho`` (voxels) and ``noise`` (the noise's share of the gradient
+        power at sigma 0.5), each ``(Z, Y, X)`` float32, NaN outside the mask.
+    """
     from .tensor import backend
 
     scales = AdaptiveScales() if scales is None else scales

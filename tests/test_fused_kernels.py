@@ -66,3 +66,18 @@ def test_sigma_step_kernels_bit_identical():
     d = ((L - prev) / du).astype(cp.float32)
     L2, d2 = A._ew("slope")(acc, prev, np.float32(du))
     assert cp.array_equal(L, L2) and cp.array_equal(d, d2)
+
+
+def test_perturbation_factor_kernel_matches_numpy_on_zero_and_random_tensors():
+    rng = np.random.default_rng(2)
+    S = rng.normal(size=(6,) + N).astype(np.float32)
+    S[:3] = np.abs(S[:3]) * 3
+    S[:, :4] = 0.0  # flat slab: zero tensor
+    l1, l2, l3 = A.eigvals_sym3(S, np)
+    sf_ref = A.perturbation_factor(l1, l2, l3, np).astype(np.float32)
+    *_, sf = A._kernel("directions")(*cp.asarray(S))
+    sf = cp.asnumpy(sf)
+    assert np.all(np.isposinf(sf[:4])) and np.all(np.isposinf(sf_ref[:4]))
+    fin = np.isfinite(sf_ref)
+    assert np.array_equal(np.isfinite(sf), fin)
+    np.testing.assert_allclose(sf[fin], sf_ref[fin], rtol=1e-6)

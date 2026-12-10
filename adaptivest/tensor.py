@@ -75,6 +75,26 @@ def structure_tensor(
     both Gaussian standard deviations in voxels. Volume edges are handled as
     ``mode="nearest"``. Runs on the GPU when there is one (*gpu* None), or as
     *gpu* says; returned on the host (numpy) either way.
+
+    Parameters
+    ----------
+    volume : array_like
+        The image, indexed (z, y, x); read as float32.
+    sigma : float
+        The derivative scale: the s.d. (voxels) of the Gaussian derivatives.
+    rho : float
+        The integration scale: the s.d. (voxels) of the Gaussian that averages the
+        gradients' outer products.
+    truncate : float
+        Gaussian kernel radius in s.d.
+    gpu : bool or None
+        None: the GPU when cupy sees one, else the CPU. True: the GPU (cupy).
+        False: the CPU (numpy and scipy).
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(6, Z, Y, X)`` float32: the components ``[zz, yy, xx, zy, zx, yx]``.
     """
     xp, gf = backend(gpu)
     S = tensor_from_gradients(gradients(volume, sigma, truncate, gf, xp), rho, truncate, gf, xp)
@@ -110,6 +130,21 @@ def eigen(S, *, slab: int = 16) -> dict:
     NaN where the tensor is zero),
     ``fa``, ``linearity`` ``(l2 - l3)/l1`` (tube-like: two strong gradient
     directions) and ``planarity`` ``(l1 - l2)/l1`` (edge- or sheet-like).
+
+    Parameters
+    ----------
+    S : array_like
+        Tensors ``(6, ...)`` in the order of :data:`COMPONENTS`, as from
+        :func:`structure_tensor` or :func:`adaptive_structure_tensor`.
+    slab : int
+        z-planes decomposed at a time: bounds the memory of the float64 temporaries.
+
+    Returns
+    -------
+    dict
+        ``values`` ``(3, ...)`` float64, the eigenvalues ``l1 >= l2 >= l3``;
+        ``direction`` ``(3, ...)`` float32; ``fa``, ``linearity`` and
+        ``planarity`` ``(...)`` float32.
     """
     S = np.asarray(S)
     shp = S.shape[1:]
@@ -140,7 +175,22 @@ def eigen(S, *, slab: int = 16) -> dict:
 
 
 def dec(direction, weight=None):
-    """Direction-encoded colour ``(..., 3)`` RGB = |x|, |y|, |z| of a (3, ...) (z, y, x) direction field."""
+    """Direction-encoded colour ``(..., 3)`` RGB = |x|, |y|, |z| of a (3, ...) (z, y, x) direction field.
+
+    Parameters
+    ----------
+    direction : array_like
+        ``(3, ...)`` directions in (z, y, x) components, such as
+        ``eigen(S)["direction"]`` or a slice of it. NaN (no direction) gives black.
+    weight : array_like, optional
+        ``(...)`` brightness that multiplies the colour (for example the intensity),
+        clipped to [0, 1].
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(..., 3)`` RGB in [0, 1].
+    """
     d = np.abs(np.nan_to_num(np.asarray(direction)))
     rgb = np.stack([d[2], d[1], d[0]], -1)
     if weight is not None:

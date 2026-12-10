@@ -1,0 +1,28 @@
+{
+ "key": "i74_0p85um",
+ "um": 0.85,
+ "centre": [
+  5856,
+  2352,
+  2312
+ ],
+ "sigma_mean": 1.7715559005737305,
+ "rho_mean": 8.075483322143555,
+ "noise_p5": 0.536732017993927,
+ "noise_p95": 0.7196056842803955,
+ "rho_median": 7.401301383972168,
+ "rho_p10": 3.7863261699676514,
+ "rho_p90": 13.64808464050293,
+ "sigma_median": 1.7398840188980103,
+ "rho_at_max": 0.014554023742675781,
+ "seconds": 51,
+ "adaptivest": "0.7.0",
+ "settings": {
+  "precision_deg": 15.0,
+  "truncate": 3.0,
+  "rho_max": 16.0,
+  "noise_window": 128.0,
+  "passes": 2,
+  "sigma_rule": "integrate"
+ }
+}

@@ -1,0 +1,28 @@
+{
+ "key": "s2146_cortex_20um",
+ "um": 20.0,
+ "centre": [
+  246,
+  486,
+  438
+ ],
+ "sigma_mean": 2.8186419010162354,
+ "rho_mean": 10.244606018066406,
+ "noise_p5": 0.6997283101081848,
+ "noise_p95": 0.9538705348968506,
+ "rho_median": 10.62336254119873,
+ "rho_p10": 4.555253028869629,
+ "rho_p90": 15.635648727416992,
+ "sigma_median": 2.3917598724365234,
+ "rho_at_max": 0.044573307037353516,
+ "seconds": 70,
+ "adaptivest": "0.7.0",
+ "settings": {
+  "precision_deg": 15.0,
+  "truncate": 3.0,
+  "rho_max": 16.0,
+  "noise_window": 128.0,
+  "passes": 2,
+  "sigma_rule": "integrate"
+ }
+}
