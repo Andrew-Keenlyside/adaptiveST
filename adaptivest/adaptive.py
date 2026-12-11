@@ -577,6 +577,16 @@ def _kernel(name):
                 _S6,
                 "float32 e0, float32 e1, float32 e2, float32 sf",
             ),
+            # eigenvalues (descending) and the smallest eigenvalue's eigenvector; NaN direction where the
+            # eigenvalues do not sum above 0 (a zero tensor: masked out or flat), as eigen() gives
+            "eigen": (
+                "double l1, l2, l3; eig3(s0, s1, s2, s3, s4, s5, l1, l2, l3);"
+                "v0 = (float)l1; v1 = (float)l2; v2 = (float)l3;"
+                "if (l1 + l2 + l3 > 0.0) { evec3(s0, s1, s2, s3, s4, s5, (float)l3, e0, e1, e2); }"
+                "else { e0 = nanf(\"\"); e1 = nanf(\"\"); e2 = nanf(\"\"); }",
+                _S6,
+                "float32 v0, float32 v1, float32 v2, float32 e0, float32 e1, float32 e2",
+            ),
             # theta^2 between the smallest eigenvector and (f0, f1, f2)
             "angle2": (
                 "double l1, l2, l3; eig3(s0, s1, s2, s3, s4, s5, l1, l2, l3);"
@@ -596,6 +606,32 @@ def _kernel(name):
 
 def _fused(xp) -> bool:
     return xp is not np
+
+
+def eigen_gpu(S):
+    """The tensor's eigen-analysis on the GPU, one fused kernel per voxel: ``values`` (3, ...) float32
+    descending and ``direction`` (3, ...) float32, the smallest eigenvalue's eigenvector (NaN where the
+    eigenvalues do not sum above 0), as cupy arrays.
+
+    Closed form (the same arithmetic as the scale searches' kernels) rather than :func:`eigen`'s
+    ``numpy.linalg.eigh``: the two agree to rounding except where two eigenvalues nearly coincide, where
+    the direction is undefined anyway; the sign is arbitrary in both.
+
+    Parameters
+    ----------
+    S : cupy.ndarray
+        Tensors ``(6, ...)`` in the order of :data:`COMPONENTS`, float32.
+
+    Returns
+    -------
+    dict
+        ``values`` and ``direction``, cupy arrays ``(3, ...)``.
+    """
+    import cupy
+
+    S = cupy.asarray(S, dtype=cupy.float32)
+    out = _kernel("eigen")(S[0], S[1], S[2], S[3], S[4], S[5])
+    return {"values": cupy.stack(out[:3]), "direction": cupy.stack(out[3:])}
 
 
 _EW = {}

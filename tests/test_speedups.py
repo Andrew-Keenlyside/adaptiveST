@@ -106,3 +106,34 @@ def test_lattice_scales_close_to_full_resolution(gstride):
     rel = np.abs(b["sigma"][sel] / a["sigma"][sel] - 1)
     fro = np.sqrt(((S2 - S1) ** 2).sum(0))[sel] / np.sqrt((S1**2).sum(0))[sel]
     assert ang.max() < 0.5 and np.percentile(rel, 99) < 0.01 and np.percentile(fro, 99) < 0.02
+
+
+def test_stream_maps_matches_the_whole_volume_function(tmp_path):
+    """stream_maps (CPU) without shrinking: the same maps and directions as adaptive_structure_tensor at the
+    same chunk; with shrinking it runs, and stores only the mask's voxels."""
+    import zarr
+
+    from adaptivest import adaptive_structure_tensor, eigen, stream_maps
+
+    sc = AdaptiveScales(rho_max=4.0, noise_window=16.0, passes=1, truncate=3.0, scale_window=1.0)
+    vol = _tubes(48)
+    mask = np.zeros(vol.shape, np.uint8)
+    mask[4:44, 6:40, 10:46] = 1
+    S, maps = adaptive_structure_tensor(vol, sc, mask=mask, chunk=32, gpu=False, return_maps=True)
+    E = eigen(S)
+    rep = stream_maps(vol, str(tmp_path / "m.zarr"), sc, mask=mask, box=32, chunk=16, gpu=False, shrink=False,
+                      log=None)
+    assert rep["boxes_computed"] == 8 and rep["mask_voxels"] == int(mask.sum())
+    g = zarr.open_group(str(tmp_path / "m.zarr"), mode="r")
+    use = np.asarray(g["mask"][:])
+    assert np.array_equal(np.asarray(g["tissue"][:]), mask > 0) and use.sum() > 0.99 * mask.sum()
+    for k in ("sigma", "rho", "noise"):
+        np.testing.assert_array_equal(np.asarray(g[k][:])[use], maps[k][use])
+    d = np.asarray(g["dir"][:])[use]
+    ref = np.moveaxis(E["direction"], 0, -1)[use]
+    assert np.abs((d * ref).sum(-1)).min() > 1 - 1e-6
+    rep2 = stream_maps(vol, str(tmp_path / "s.zarr"), sc, mask=mask, box=32, chunk=16, gpu=False, log=None)
+    g2 = zarr.open_group(str(tmp_path / "s.zarr"), mode="r")
+    assert rep2["mask_voxels"] == int(mask.sum())
+    assert not np.asarray(g2["mask"][:])[mask == 0].any()
+    assert np.isfinite(np.asarray(g2["sigma"][:])[np.asarray(g2["mask"][:])]).all()

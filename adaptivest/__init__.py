@@ -18,6 +18,7 @@ from .adaptive import (
     adaptive_structure_tensor,
     auto_chunk,
     blend_halo,
+    eigen_gpu,
     rho_grid,
     scale_maps_chunk,
     scale_window_at,
@@ -25,6 +26,7 @@ from .adaptive import (
     tensor_from_scales,
 )
 from .adaptive import scale_maps_volume as scale_maps
+from .stream import stream_maps
 from .tensor import COMPONENTS, dec, eigen, structure_tensor
 
 __version__ = "0.7.0"
@@ -42,10 +44,12 @@ __all__ = [
     "scale_window_at",
     "dec",
     "eigen",
+    "eigen_gpu",
     "rho_grid",
     "scale_maps",
     "scale_maps_chunk",
     "sigma_grid",
+    "stream_maps",
     "structure_tensor",
     "tensor_from_scales",
 ]
