@@ -61,6 +61,7 @@ from .adaptive import (
     _fused,
     _gradients,
     _kernel,
+    _lattice_reach,
     _radius,
     eigvals_sym3,
     perturbation_factor,
@@ -637,8 +638,19 @@ class KMaps:
         """
         xp, gf, t, c = self.xp, self.gf, self.scales.truncate, self.c
         pool = lambda a: gf(a, self.sw, mode="nearest", truncate=3.0)  # noqa: E731
-        grads = [_gradients(a, s, t, gf, xp, self.support) for a in (self.img, self.noisy)]
         steps = [_lattice_step(r, c) for r in self.scales.rho_grid]
+        # Everything on the part of the tile the measured cells read (each window's reach of them), its
+        # start on a node of every lattice: the same values there as on the whole tile.
+        dmax = max(steps)
+        reach = max(_radius(r, t) if d == 1 else _lattice_reach(r, d, t) for r, d in zip(self.scales.rho_grid, steps))
+        G = tuple(slice(max(0, a - reach) // dmax * dmax, min(p, h + reach))
+                  for a, h, p in zip(self.lo, self.hi, self.pshape))
+        rs = _radius(s, t)
+        Gc = tuple(slice(max(0, g.start - rs), min(p, g.stop + rs)) for g, p in zip(G, self.pshape))
+        sup = None if self.support is None else self.support[Gc]
+        inG = tuple(slice(g.start - q.start, g.stop - q.start) for g, q in zip(G, Gc))
+        grads = [tuple(xp.ascontiguousarray(q[inG]) for q in _gradients(a[Gc], s, t, gf, xp, sup))
+                 for a in (self.img, self.noisy)]
         pre = {}
         row = []
         for i, (r, d) in enumerate(zip(self.scales.rho_grid, steps)):
@@ -648,15 +660,22 @@ class KMaps:
             if d > 1 and all(e == d for e in steps[i + 1 :]):
                 grads = None  # the later rhos need only these pre-smoothed products
             if d == 1:
-                S0 = _lattice_tensor(grads[0], r, d, t, gf, xp, crop)
+                # this window's reach of the cells only
+                rr = _radius(r, t)
+                sub = tuple(slice(max(g.start, a - rr) - g.start, min(g.stop, h + rr) - g.start)
+                            for a, h, g in zip(self.lo, self.hi, G))
+                at = tuple(slice(a - g.start - q.start, h - g.start - q.start)
+                           for a, h, g, q in zip(self.lo, self.hi, G, sub))
+                S0 = _lattice_tensor([q[sub] for q in grads[0]], r, d, t, gf, xp, at)
             else:
-                S0 = _lattice_finish(pre[d][0], r, d, t, gf, xp, crop)
+                at = tuple(slice((a - g.start) // d, (h - g.start) // d) for a, h, g in zip(self.lo, self.hi, G))
+                S0 = _lattice_finish(pre[d][0], r, d, t, gf, xp, at)
             e0, Sf = _directions(S0, xp, want_s=True)
             del S0
             if d == 1:
-                S1 = _lattice_tensor(grads[1], r, d, t, gf, xp, crop)
+                S1 = _lattice_tensor([q[sub] for q in grads[1]], r, d, t, gf, xp, at)
             else:
-                S1 = _lattice_finish(pre[d][1], r, d, t, gf, xp, crop)
+                S1 = _lattice_finish(pre[d][1], r, d, t, gf, xp, at)
             th2 = _angles2(S1, e0, xp)
             del S1, e0
             m = self.valid[::d, ::d, ::d][crop] & xp.isfinite(Sf) & (Sf > 0)

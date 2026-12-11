@@ -259,3 +259,43 @@ def test_shared_pass_gradients_are_the_same_numbers(gpu):
             ref = _ref_gradients(v, sup, s, gf, xp)
             for a, b in zip(got, ref):
                 assert a.dtype == b.dtype and bool((a == b).all())
+
+
+@pytest.mark.parametrize("window", [16.0, 32.0])
+def test_k_maps_on_the_part_their_cells_read_are_the_whole_tile_maps(window):
+    """K measured from the part of the tile its cells read: the same cells as from the whole tile (window 32:
+    cells of 2 voxels, windows on the 2-voxel lattice)."""
+    from adaptivest import local_noise as LN
+
+    sc = AdaptiveScales(rho_max=8.0, noise_window=window, passes=1, truncate=3.0)
+    n = 131
+    tile = _tubes(n, noise=1.5)
+    noisy = tile + LN.LocalNoise(tile, sc.rho_max, sc.noise_window, sgf, np, origin=(0, 0, 0)).layer()
+    sup = (_tubes(n, noise=1.0, seed=5) > -0.5).astype(np.float32)
+    region = (slice(58, 76), slice(52, 83), slice(61, 71))
+    km = LN.KMaps(tile, noisy, sup, sc, sgf, np, region=region)
+    assert {LN._lattice_step(r, km.c) for r in sc.rho_grid} == ({1} if window == 16 else {1, 2})
+    assert all(a > 0 for a in km.lo)
+    got = km._row(0.5)
+    # the whole tile: the earlier route (gradients and windows over all of it, then cropped)
+    t, c = sc.truncate, km.c
+    grads = [AD._gradients(a, 0.5, t, sgf, np, km.support) for a in (km.img, km.noisy)]
+    for i, r in enumerate(sc.rho_grid):
+        d = LN._lattice_step(r, c)
+        crop = tuple(slice(a // d, h // d) for a, h in zip(km.lo, km.hi))
+        S0 = LN._lattice_tensor(grads[0], r, d, t, sgf, np, crop)
+        S1 = LN._lattice_tensor(grads[1], r, d, t, sgf, np, crop)
+        e0, Sf = LN._directions(S0, np, want_s=True)
+        th2 = LN._angles2(S1, e0, np)
+        m = km.valid[::d, ::d, ::d][crop] & np.isfinite(Sf) & (Sf > 0)
+        Sf, th2 = np.where(m, Sf, 0.0).astype(np.float32), np.where(m, th2, 0.0).astype(np.float32)
+        cc = c // d
+        pool = lambda a: sgf(a, km.sw, mode="nearest", truncate=3.0)  # noqa: E731
+        m1 = m & (th2 < AD.V_RANDOM / 2)
+        K0 = pool(LN._bsum(th2 * m1, cc)) / np.maximum(pool(LN._bsum(Sf * m1, cc)), 1e-30)
+        K0v = K0
+        for ax in range(3):
+            K0v = np.repeat(K0v, cc, axis=ax)
+        m2 = m & (Sf * K0v < AD.V_RANDOM / 2)
+        ref = (pool(LN._bsum(th2 * m2, cc)) / np.maximum(pool(LN._bsum(Sf * m2, cc)), 1e-30)).astype(np.float32)
+        np.testing.assert_array_equal(got[i], ref, err_msg=f"rho {r}")
