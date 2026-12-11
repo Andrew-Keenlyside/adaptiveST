@@ -190,6 +190,13 @@ class AdaptiveScales:
     #: linearly back to the voxels. A window of 2.8 voxels or more is eligible (below 8 voxels: at most 2).
     #: 1 (the default) computes every window at full resolution, unchanged.
     blend_stride: int = 1
+    #: Lattice step (1, 2 or 4 voxels) the integrated tensor computes its larger derivative scales on: a
+    #: scale s of at least 2 d (d at most *gradient_stride*) is differentiated on every d-th voxel of the
+    #: image (and the mask) smoothed at d/2, at the remaining sqrt(s^2 - (d/2)^2) / d steps, and its
+    #: tensors are windowed there and interpolated linearly back to the voxels, as ``blend_stride`` does
+    #: for the windows. Only where every window of the scale is at least d voxels. 1 (the default)
+    #: computes every scale at full resolution, unchanged.
+    gradient_stride: int = 1
 
     def __post_init__(self):
         if self.passes not in (1, 2):
@@ -198,6 +205,8 @@ class AdaptiveScales:
             raise ValueError(f"stride must be 1, 2 or 4, got {self.stride!r}")
         if self.blend_stride not in (1, 2, 4):
             raise ValueError(f"blend_stride must be 1, 2 or 4, got {self.blend_stride!r}")
+        if self.gradient_stride not in (1, 2, 4):
+            raise ValueError(f"gradient_stride must be 1, 2 or 4, got {self.gradient_stride!r}")
         if self.noise_draw not in ("host", "device"):
             raise ValueError(f"noise_draw must be 'host' or 'device', got {self.noise_draw!r}")
         if self.sigma_rule not in SIGMA_RULES:
@@ -251,6 +260,8 @@ class AdaptiveScales:
             del d["noise_draw"]  # the default leaves the settings (and their hashes) as they were
         if d["blend_stride"] == 1:
             del d["blend_stride"]  # the default leaves the settings (and their hashes) as they were
+        if d["gradient_stride"] == 1:
+            del d["gradient_stride"]  # the default leaves the settings (and their hashes) as they were
         return d
 
     @classmethod
@@ -284,6 +295,7 @@ class AdaptiveScales:
             scale_window_rule=str(d.get("scale_window_rule", "squares")),
             noise_draw=str(d.get("noise_draw", "host")),
             blend_stride=int(d.get("blend_stride", 1)),
+            gradient_stride=int(d.get("gradient_stride", 1)),
         )
 
 
@@ -1152,7 +1164,7 @@ def scale_maps(
 
 def tile_scales(
     tile, scales: AdaptiveScales, gaussian_filter, xp, *, margin: int = 0, support=None, origin=None, crop=False,
-    variance=None,
+    variance=None, sigma: bool = True,
 ):
     """The noise and the scale maps of a padded tile.
 
@@ -1165,7 +1177,8 @@ def tile_scales(
     and over that block sigma(x), rho(x) and the noise's share of the gradient
     power at :data:`SIGMA0`. The noise and ``K`` are measured over the whole tile.
     *variance*, a dict, receives the last rho search's ``predicted_variance`` over the block
-    (:func:`rho_map`).
+    (:func:`rho_map`). *sigma* False (one pass only) skips the sigma step and returns None for sigma:
+    :func:`adaptive_tensor_block` reads sigma off the integrated tensor's sums instead.
     """
     from .local_noise import KMaps, LocalNoise, pool_reach
 
@@ -1214,6 +1227,10 @@ def tile_scales(
             block, scales, gaussian_filter, xp, kmap=kmap, focus=max(0, m - _radius(RHO_SMOOTH, t)), support=sup,
             variance=variance,
         )
+        if not sigma:
+            # The integrated tensor reads its own sigma off the windowed responses it sums (the same
+            # numbers as sigma_integrated, to rounding): the caller takes sigma from the blend.
+            return block, sup, m, None, rho, share
         sig = _sigma_step(block, rho, scales, gaussian_filter, xp, focus=max(0, m), support=sup, crop=crop)
         return block, sup, m, sig, rho, share
     halo = chain_halo(scales.rho_max, t)
@@ -1274,30 +1291,220 @@ def blend_halo(scales: AdaptiveScales) -> int:
     return _radius(max(scales.sigma_grid), t) + _radius(max(scales.rho_grid), t)
 
 
-def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, xp, inner, shape, support, origin=None):
+def _grad_step(s, gradient_stride):
+    """The lattice step derivative scale *s* is differentiated on at the setting *gradient_stride* (1, 2 or 4):
+    the largest power of two d, at most *gradient_stride*, with s at least 2 d."""
+    d = 1
+    while 2 * d <= int(gradient_stride) and s >= 2.0 * (2 * d) - 1e-9:
+        d *= 2
+    return d
+
+
+def _smooth_decimate(a, d, truncate, xp, start=(0, 0, 0)):
+    """*a* smoothed with a Gaussian of d/2 voxels (edges as ``mode="nearest"``) at every *d*-th voxel from
+    *start*: smoothed along one axis and kept there before the next axis is smoothed, which gives the same
+    values as smoothing the whole array first, for a fraction of the work."""
+    if d == 1:
+        return a
+    if xp is np:
+        from scipy.ndimage import gaussian_filter1d
+    else:
+        from cupyx.scipy.ndimage import gaussian_filter1d
+    for ax in range(a.ndim):
+        a = gaussian_filter1d(a, d / 2.0, axis=ax, mode="nearest", truncate=truncate)
+        sl = [slice(None)] * a.ndim
+        sl[ax] = slice(int(start[ax]), None, d)
+        a = xp.ascontiguousarray(a[tuple(sl)])
+    return a
+
+
+def _lattice_gradients(mv, m, s, d, truncate, gaussian_filter, xp):
+    """``(gz, gy, gx)`` per voxel at derivative scale *s*, on the lattice of step *d*, from *mv* (the image
+    times the support; the image when *m* is None) and *m* (the support), both smoothed at d/2 and kept at
+    every d-th voxel: :func:`_gradients` with the remaining ``sqrt(s^2 - (d/2)^2) / d`` lattice steps."""
+    sl = math.sqrt(s * s - (d / 2.0) ** 2) / d
+    if m is None:
+        return tuple(
+            (gaussian_filter(mv, sl, order=o, mode="nearest", truncate=truncate) / d).astype(xp.float32)
+            for o in _ORDERS
+        )
+    c = gaussian_filter(m, sl, mode="nearest", truncate=truncate)
+    cv = gaussian_filter(mv, sl, mode="nearest", truncate=truncate)
+    ok = c > 1e-3
+    inv2 = xp.where(ok, 1.0 / xp.where(ok, c, 1.0) ** 2, 0.0).astype(xp.float32) / np.float32(d)
+    out = []
+    for o in _ORDERS:
+        dv = gaussian_filter(mv, sl, order=o, mode="nearest", truncate=truncate)
+        dc = gaussian_filter(m, sl, order=o, mode="nearest", truncate=truncate)
+        out.append(((dv * c - cv * dc) * inv2).astype(xp.float32))
+    return tuple(out)
+
+
+class _BlendLevel:
+    """The integrated tensor's sums on the lattice of step *d* (nodes at volume positions that are multiples
+    of d, covering *inner* and one node beyond it), weighted with rho at the nodes and interpolated linearly
+    to the voxels once at the end: one interpolation per lattice instead of one per (scale, window)."""
+
+    def __init__(self, inner, org, d, rho, scales, xp, want_sigma):
+        self.d, self.inner, self.xp = d, inner, xp
+        self.a0 = tuple(i.start - ((o + i.start) % d) for i, o in zip(inner, org))
+        self.n = tuple((i.stop - 1 - a) // d + 2 for i, a in zip(inner, self.a0))
+        r = rho
+        for ax, (a, n, i) in enumerate(zip(self.a0, self.n, inner)):
+            ix = np.clip(a + d * np.arange(n) - i.start, 0, (i.stop - i.start) - 1)
+            r = xp.take(r, xp.asarray(ix), axis=ax)
+        self.rho = r
+        self.wr0 = _log_weights(r, scales.rho_grid, xp)
+        self.acc = xp.zeros((6,) + self.n, dtype=xp.float32)
+        self.tot = xp.zeros(self.n, dtype=xp.float32)
+        self.R = xp.zeros(self.n, dtype=xp.float32) if want_sigma else None
+        self.num = xp.zeros(self.n, dtype=xp.float64) if want_sigma else None
+        self.den = xp.zeros(self.n, dtype=xp.float64) if want_sigma else None
+        self._w = (None, None)
+
+    def weights(self, s, scales):
+        if self._w[0] != s:
+            self._w = (s, _scale_weights(self.rho, s, scales, self.xp, self.wr0))
+        return self._w[1]
+
+    def add(self, S, start, s, k, scales):
+        """Adds window *k*'s tensors of scale *s*, ``S`` (6, ...) on this lattice from the block position
+        *start* (a node), over this level's nodes."""
+        xp, d = self.xp, self.d
+        off = tuple((a - b) // d for a, b in zip(self.a0, start))
+        S = S[(slice(None),) + tuple(slice(o, o + n) for o, n in zip(off, self.n))]
+        w = ((s * s) * self.weights(s, scales)[k]).astype(xp.float32)
+        self.acc += w[None] * S
+        tr = w * (S[0] + S[1] + S[2])
+        self.tot += tr
+        if self.R is not None:
+            self.R += tr
+
+    def end_scale(self, s):
+        if self.R is not None:
+            R = self.R.astype(self.xp.float64)
+            self.num += R * math.log(s)
+            self.den += R
+            self.R[...] = 0.0
+
+    def finish(self, acc, tot, num, den):
+        xp, d = self.xp, self.d
+        off = tuple(i.start - a for i, a in zip(self.inner, self.a0))
+        core = tuple(i.stop - i.start for i in self.inner)
+        for i in range(6):
+            acc[i] += _lattice_up_at(self.acc[i], off, core, d, xp)
+        tot += _lattice_up_at(self.tot, off, core, d, xp)
+        if num is not None:
+            num += _lattice_up_at(self.num, off, core, d, xp).astype(xp.float64)
+            den += _lattice_up_at(self.den, off, core, d, xp).astype(xp.float64)
+
+
+def _align_down(a, o, d):
+    """The largest block position at or below *a* whose volume position (*o* + it) is a multiple of *d*."""
+    return a - ((o + a) % d)
+
+
+def _pyramid_scale(block, support, s, ds, pairs, scales, gaussian_filter, xp, inner, shape, org, lev):
+    """Scale *s*'s windows (*pairs* of grid rho index and weight) on the lattice of step *ds*, added to *lev*:
+    the image and the support smoothed at ds/2 and kept at every ds-th voxel, differentiated there at
+    ``sqrt(s^2 - (ds/2)^2) / ds`` steps; the products smoothed at half a step (the lattice route's
+    pre-smoothing, which the support has had already) and times the support, then windowed as
+    :func:`_lattice_smooth` does. False (nothing added) when the lattice would read beyond the block."""
+    t = scales.truncate
+    rw = max(_radius(math.sqrt(scales.rho_grid[k] ** 2 - (ds / 2.0) ** 2) / ds, t) for k, _ in pairs)
+    rg = _radius(math.sqrt(s * s - (ds / 2.0) ** 2) / ds, t)
+    rp = _radius(ds / 2.0, t)
+    # lattice nodes the windows are evaluated on (the level's nodes plus the windows' reach), those the
+    # gradients are needed on (plus the derivative's reach), and the voxels the smoothing reads
+    lo = [_align_down(i.start - ds * (rw + 1), o, ds) for i, o in zip(inner, org)]
+    nl = [(i.stop - 1 + ds * (rw + 2) - a) // ds + 1 for i, a in zip(inner, lo)]
+    go = [a - ds * rg for a in lo]
+    ng = [n + 2 * rg for n in nl]
+    p0 = [a - rp for a in go]
+    p1 = [a + ds * (n - 1) + rp + 1 for a, n in zip(go, ng)]
+    if any(a < 0 for a in p0) or any(b > n for b, n in zip(p1, shape)):
+        return False
+    preg = tuple(slice(a, b) for a, b in zip(p0, p1))
+    v = xp.asarray(block[preg], dtype=xp.float32)
+    start = (rp, rp, rp)
+    if support is None:
+        mv, m = _smooth_decimate(v, ds, t, xp, start), None
+    else:
+        sp = xp.asarray(support[preg], dtype=xp.float32)
+        mv = _smooth_decimate(sp * v, ds, t, xp, start)
+        m = _smooth_decimate(sp, ds, t, xp, start)
+        del sp
+    del v
+    mv = mv[tuple(slice(0, n) for n in ng)]
+    m = None if m is None else m[tuple(slice(0, n) for n in ng)]
+    g = _lattice_gradients(mv, m, s, ds, t, gaussian_filter, xp)
+    del mv
+    lat = tuple(slice(rg, rg + n) for n in nl)
+    g = tuple(xp.ascontiguousarray(a[lat]) for a in g)
+    m = None if m is None else xp.ascontiguousarray(m[lat])
+    pre = []
+    for p, q in _PRODUCTS:
+        prod = gaussian_filter(g[p] * g[q], 0.5, mode="nearest", truncate=t)
+        pre.append(prod if m is None else prod * m)
+        del prod
+    del g, m
+    for k, _ in pairs:
+        S = xp.stack([_lattice_smooth(a, scales.rho_grid[k], ds, t, gaussian_filter) for a in pre])
+        lev.add(S, lo, s, k, scales)
+        del S
+    lev.end_scale(s)
+    return True
+
+
+def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, xp, inner, shape, support, origin=None,
+                      sigma_out=None):
     """``sigma_rule="integrate"``: ``sum_s s^2 S(s, rho(x)) / sum_s s^2 tr S(s, rho(x))`` over every grid
     sigma, each ``S`` blended between the neighbouring grid rho. A scale's share of the result is its share
     of the windowed Lindeberg response ``R(s) = s^2 tr S(s, rho)``, and its direction enters trace-
-    normalised. *sigma* is not used except that a NaN there, as in rho, gives a zero tensor. With
-    ``scales.scale_window`` scale ``s`` has its own window (:attr:`AdaptiveScales.scale_window_rule`).
+    normalised. *sigma* is not used except that a NaN there, as in rho, gives a zero tensor (None: rho
+    alone). With ``scales.scale_window`` scale ``s`` has its own window (:attr:`AdaptiveScales.scale_window_rule`).
     With ``scales.blend_stride`` above 1, a window whose lattice route fits in the block's margin is
-    computed on its lattice (aligned to the volume by *origin*, the block's first voxel there)."""
+    computed on its lattice (aligned to the volume by *origin*, the block's first voxel there); with
+    ``scales.gradient_stride`` above 1, so is a large derivative scale (:func:`_pyramid_scale`). Lattice
+    results are summed on their lattice and interpolated to the voxels once per lattice.
+
+    *sigma_out*, a dict, receives ``sigma`` over *inner*: the R-weighted geometric mean of the grid sigmas,
+    ``exp(sum_s R(s) log s / sum_s R(s))``, clipped to the grid (SIGMA0 where no scale responds): the
+    windowed responses :func:`sigma_integrated` computes, read off the sums made here."""
     t = scales.truncate
     org = (0,) * len(shape) if origin is None else tuple(int(o) for o in origin)
     room = min(min(i.start, n - i.stop) for i, n in zip(inner, shape))
     rho = _at_least_f32(xp.asarray(rho), xp)
-    ok = xp.isfinite(rho) & xp.isfinite(_at_least_f32(xp.asarray(sigma), xp))
+    ok = xp.isfinite(rho)
+    if sigma is not None:
+        ok = ok & xp.isfinite(_at_least_f32(xp.asarray(sigma), xp))
     rho = xp.where(ok, rho, xp.nan)
     wr0 = _log_weights(rho, scales.rho_grid, xp)
     core = tuple(s.stop - s.start for s in inner)
     acc = xp.zeros((6,) + core, dtype=xp.float32)
     tot = xp.zeros(core, dtype=xp.float32)
+    want = sigma_out is not None
+    num = xp.zeros(core, dtype=xp.float64) if want else None
+    den = xp.zeros(core, dtype=xp.float64) if want else None
+    levels = {}
+
+    def level(d):
+        if d not in levels:
+            levels[d] = _BlendLevel(inner, org, d, rho, scales, xp, want)
+        return levels[d]
+
     if bool(ok.any()):
         for s in scales.sigma_grid:
             # This scale's own window: rho(x), or with scale_window the window scale_window_rule builds.
             wr = _scale_weights(rho, s, scales, xp, wr0)
             pairs = [(k, w) for k, w in wr.items() if bool(w.any())]
             if not pairs:
+                continue
+            ds = _grad_step(s, scales.gradient_stride)
+            while ds > 1 and min(scales.rho_grid[k] for k, _ in pairs) < ds:
+                ds //= 2  # every window at least the step: the lattice's pre-smoothing stays inside it
+            if ds > 1 and _pyramid_scale(block, support, s, ds, pairs, scales, gaussian_filter, xp, inner, shape,
+                                         org, level(ds)):
                 continue
             step = {}
             for k, _ in pairs:
@@ -1313,6 +1520,7 @@ def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, 
             sup = None if support is None else support[crop]
             grads = _gradients(block[crop], s, t, gaussian_filter, xp, sup)
             lat = {}
+            R = xp.zeros(core, dtype=xp.float32) if want else None
             for k, wrk in pairs:
                 d = step[k]
                 if d > 1:
@@ -1329,25 +1537,22 @@ def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, 
                         preg = _grow(lreg, _radius(d / 2.0, t), shape)
                         g = tuple(xp.ascontiguousarray(gr[_within(preg, crop)]) for gr in grads)
                         sp = None if support is None else support[preg]
+                        st = tuple(a.start - b.start for a, b in zip(lreg, preg))
                         pre = []
                         for pp, qq in _PRODUCTS:
                             prod = g[pp] * g[qq]
                             if sp is not None:
                                 prod = prod * sp
-                            sm = gaussian_filter(prod, d / 2.0, mode="nearest", truncate=t)
-                            pre.append(xp.ascontiguousarray(sm[_within(lreg, preg)][::d, ::d, ::d]))
+                            sm = _smooth_decimate(prod, d, t, xp, st)
+                            n = tuple(-(-(a.stop - a.start) // d) for a in lreg)
+                            pre.append(xp.ascontiguousarray(sm[tuple(slice(0, m) for m in n)]))
                             del sm, prod
                         del g, sp
-                        lat[d] = (pre, lreg)
-                    pre, lreg = lat[d]
-                    off = tuple(i.start - l.start for i, l in zip(inner, lreg))
-                    S = xp.stack([
-                        _lattice_up_at(_lattice_smooth(a, r, d, t, gaussian_filter), off, core, d, xp) for a in pre
-                    ])
-                    w = ((s * s) * wrk).astype(xp.float32)
-                    acc += w[None] * S
-                    tot += w * (S[0] + S[1] + S[2])
-                    del S, w
+                        lat[d] = (pre, tuple(a.start for a in lreg))
+                    pre, lstart = lat[d]
+                    S = xp.stack([_lattice_smooth(a, r, d, t, gaussian_filter) for a in pre])
+                    level(d).add(S, lstart, s, k, scales)
+                    del S
                     continue
                 need = _grow(inner, _radius(scales.rho_grid[k], t), shape)
                 S = _tensor(
@@ -1361,10 +1566,29 @@ def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, 
                 )[(slice(None), *_within(inner, need))]
                 w = ((s * s) * wrk).astype(xp.float32)
                 acc += w[None] * S
-                tot += w * (S[0] + S[1] + S[2])
-                del S, w
+                tr = w * (S[0] + S[1] + S[2])
+                tot += tr
+                if want:
+                    R += tr
+                del S, w, tr
             del grads, lat
+            if want:
+                R = R.astype(xp.float64)
+                num += R * math.log(s)
+                den += R
+                del R
+            for lv in levels.values():
+                lv.end_scale(s)
+    for lv in levels.values():
+        lv.finish(acc, tot, num, den)
+    levels.clear()
     acc *= (xp.where(tot > 0, 1.0 / xp.where(tot > 0, tot, 1.0), 0.0)).astype(xp.float32)[None]
+    if want:
+        grid = scales.sigma_grid
+        lu = xp.where(den > 0, num / xp.where(den > 0, den, 1.0), math.log(SIGMA0))
+        sig = xp.exp(xp.clip(lu, math.log(min(grid)), math.log(max(grid))))
+        sigma_out["sigma"] = xp.where(ok, sig, xp.nan)
+        del num, den, lu, sig
     out = xp.zeros((6,) + shape, dtype=tensor_dtype)
     out[(slice(None), *inner)] = acc
     return out
@@ -1382,6 +1606,7 @@ def tensor_from_scales(
     margin: int = 0,
     support=None,
     origin=None,
+    sigma_out=None,
 ):
     """``S`` ``(6, *block.shape)`` at *tensor_dtype* from given scale maps: the blend step alone.
 
@@ -1416,6 +1641,13 @@ def tensor_from_scales(
     support : array, optional
         0/1 of *block*'s shape: every gradient and every average sees only the supported
         voxels (a mask, as in :func:`adaptive_structure_tensor`).
+    origin : tuple of int, optional
+        The block's first voxel in the volume: aligns the lattices of ``blend_stride`` and
+        ``gradient_stride`` to the volume, so tiles agree.
+    sigma_out : dict, optional
+        Under ``sigma_rule="integrate"``: receives ``sigma`` over the block without *margin*, read
+        off the integrated tensor's sums (:func:`sigma_integrated`'s numbers, to rounding). *sigma*
+        may then be None.
 
     Returns
     -------
@@ -1433,12 +1665,16 @@ def tensor_from_scales(
     shape = tuple(int(n) for n in block.shape)
     m = int(margin)
     inner = tuple(slice(m, n - m) for n in shape)
-    if tuple(int(n) for n in sigma.shape) != tuple(s.stop - s.start for s in inner):
-        raise ValueError(f"scale maps {tuple(sigma.shape)} do not cover the block {shape} without margin {m}")
+    want = tuple(s.stop - s.start for s in inner)
+    for name, a in (("sigma", sigma), ("rho", rho)):
+        if a is not None and tuple(int(n) for n in a.shape) != want:
+            raise ValueError(f"scale map {name} {tuple(a.shape)} does not cover the block {shape} without margin {m}")
+    if sigma is None and scales.sigma_rule != "integrate":
+        raise ValueError('sigma=None needs sigma_rule="integrate"')
     # Stored maps may be float16: weigh them at float32 at least.
     if scales.sigma_rule == "integrate":
         return _integrated_blend(
-            block, sigma, rho, scales, gaussian_filter, tensor_dtype, xp, inner, shape, support, origin
+            block, sigma, rho, scales, gaussian_filter, tensor_dtype, xp, inner, shape, support, origin, sigma_out
         )
     ws = _log_weights(_at_least_f32(xp.asarray(sigma), xp), scales.sigma_grid, xp)
     wr = _log_weights(_at_least_f32(xp.asarray(rho), xp), scales.rho_grid, xp)
@@ -1500,54 +1736,65 @@ def adaptive_tensor_block(
     """
     xp = _xp_of(block) if xp is None else xp
     full = tuple(int(n) for n in block.shape)
-    # With lattice windows the blend reads the whole margin (the noise pooling's too): keep the tile.
-    whole = (block, support) if scales.blend_stride > 1 else None
+    # With lattice windows or lattice scales the blend reads the whole margin (the noise pooling's too):
+    # keep the tile.
+    whole = (block, support) if (scales.blend_stride > 1 or scales.gradient_stride > 1) else None
+    # One pass, integrated tensor: sigma is read off the blend's own sums, not computed beforehand.
+    fold = scales.passes == 1 and scales.sigma_rule == "integrate"
     pv = {} if maps is not None and predicted_variance else None
     block, support, m, sig, rho, share = tile_scales(
-        block, scales, gaussian_filter, xp, margin=margin, support=support, origin=origin, crop=crop, variance=pv
+        block, scales, gaussian_filter, xp, margin=margin, support=support, origin=origin, crop=crop, variance=pv,
+        sigma=not fold,
     )
     off = (full[0] - block.shape[0]) // 2
     shape = tuple(int(n) for n in block.shape)
+    placed = tuple(slice(off, off + n) for n in shape)
     if maps is not None:
         extra = () if pv is None else (("predicted_variance", pv.pop("predicted_variance")),)
-        for key, a in (("rho", rho), ("sigma", sig), ("noise", share)) + extra:
+        for key, a in (("rho", rho), ("noise", share)) + (() if fold else (("sigma", sig),)) + extra:
             out = xp.full(full, xp.nan, dtype=xp.float32)
-            out[tuple(slice(off, off + n) for n in shape)] = a
+            out[placed] = a
             maps[key] = out
     del share
     m = m if all(n > 2 * m for n in shape) else 0
     inner = tuple(slice(m, n - m) for n in shape)
     bo = None if origin is None else tuple(int(o) + off for o in origin)
+    so = {} if fold else None
     if whole is not None and m > 0:
         # The blend on the whole tile, its maps the same core: S lands where it would have.
         wb, ws = whole
         wb = xp.asarray(wb, dtype=xp.float32)
         ws = None if ws is None else xp.asarray(ws, dtype=xp.float32)
         S = tensor_from_scales(
-            wb, sig[inner], rho[inner], scales, gaussian_filter=gaussian_filter, tensor_dtype=tensor_dtype,
-            xp=xp, margin=m + off, support=ws, origin=origin,
+            wb, None if fold else sig[inner], rho[inner], scales, gaussian_filter=gaussian_filter,
+            tensor_dtype=tensor_dtype, xp=xp, margin=m + off, support=ws, origin=origin, sigma_out=so,
         )
-        del rho, sig, wb, ws, whole
-        return S
-    del whole
-    S = tensor_from_scales(
-        block,
-        sig[inner],
-        rho[inner],
-        scales,
-        gaussian_filter=gaussian_filter,
-        tensor_dtype=tensor_dtype,
-        xp=xp,
-        margin=m,
-        support=support,
-        origin=bo,
-    )
+        del wb, ws, whole
+    else:
+        del whole
+        S = tensor_from_scales(
+            block,
+            None if fold else sig[inner],
+            rho[inner],
+            scales,
+            gaussian_filter=gaussian_filter,
+            tensor_dtype=tensor_dtype,
+            xp=xp,
+            margin=m,
+            support=support,
+            origin=bo,
+            sigma_out=so,
+        )
+        if shape != full:
+            out = xp.zeros((6,) + full, dtype=tensor_dtype)
+            out[(slice(None), *placed)] = S
+            S = out
     del rho, sig
-    if shape == full:
-        return S
-    out = xp.zeros((6,) + full, dtype=tensor_dtype)
-    out[(slice(None), *(slice(off, off + n) for n in shape))] = S
-    return out
+    if fold and maps is not None:
+        out = xp.full(full, xp.nan, dtype=xp.float32)
+        out[tuple(slice(off + i.start, off + i.stop) for i in inner)] = so["sigma"]
+        maps["sigma"] = out
+    return S
 
 
 # ---------------------------------------------------------------------------

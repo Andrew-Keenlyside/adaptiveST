@@ -1,0 +1,108 @@
+"""Speed changes: sigma from the integrated tensor's sums (same numbers), large derivative scales on lattices
+(close to full resolution), the lattice sums, and the defaults unchanged."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from scipy.ndimage import gaussian_filter as sgf
+
+from adaptivest import AdaptiveScales
+from adaptivest import adaptive as AD
+
+
+def _tubes(n, radius=3.0, spacing=10.0, noise=0.3, seed=0):
+    """Parallel tubes along an oblique axis, plus noise."""
+    rng = np.random.default_rng(seed)
+    u = np.array([0.6, 0.48, 0.64])
+    u /= np.linalg.norm(u)
+    e1 = np.cross(u, [1.0, 0.0, 0.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(u, e1)
+    z, y, x = np.indices((n, n, n), dtype=np.float32) - n / 2
+    a = e1[0] * z + e1[1] * y + e1[2] * x
+    b = e2[0] * z + e2[1] * y + e2[2] * x
+    r = np.hypot(a - spacing * np.round(a / spacing), b - spacing * np.round(b / spacing))
+    v = np.clip(radius - r + 0.5, 0, 1) + rng.normal(0, noise, (n, n, n))
+    return sgf(v, 0.7).astype(np.float32)
+
+
+def _angles(Sa, Sb, sel):
+    da = np.moveaxis(AD.smallest_eigvec(Sa, AD.eigvals_sym3(Sa, np)[2], np), 0, -1)[sel]
+    db = np.moveaxis(AD.smallest_eigvec(Sb, AD.eigvals_sym3(Sb, np)[2], np), 0, -1)[sel]
+    return np.degrees(np.arccos(np.clip(np.abs((da * db).sum(-1)), 0, 1)))
+
+
+def test_defaults_serialise_as_before():
+    assert "gradient_stride" not in AdaptiveScales(passes=1).as_dict()
+    s = AdaptiveScales(passes=1, gradient_stride=4)
+    assert AdaptiveScales.from_dict(s.as_dict()) == s
+    with pytest.raises(ValueError):
+        AdaptiveScales(gradient_stride=3)
+
+
+def test_grad_step():
+    assert [AD._grad_step(s, 4) for s in AdaptiveScales(rho_max=16).sigma_grid] == [1, 1, 1, 1, 1, 1, 2, 2, 4, 4]
+    assert [AD._grad_step(s, 2) for s in AdaptiveScales(rho_max=16).sigma_grid] == [1, 1, 1, 1, 1, 1, 2, 2, 2, 2]
+    assert all(AD._grad_step(s, 1) == 1 for s in AdaptiveScales(rho_max=16).sigma_grid)
+
+
+@pytest.mark.parametrize("d", [2, 4])
+def test_smooth_decimate_is_smoothing_then_keeping_every_dth_voxel(d):
+    a = np.random.default_rng(1).standard_normal((37, 29, 33)).astype(np.float32)
+    st = (1, 0, 3)
+    ref = sgf(a, d / 2.0, mode="nearest", truncate=3.0)[st[0]::d, st[1]::d, st[2]::d]
+    np.testing.assert_allclose(AD._smooth_decimate(a, d, 3.0, np, st), ref, rtol=0, atol=1e-6 * np.abs(a).max())
+
+
+def test_one_pass_sigma_from_the_blend_is_the_sigma_step():
+    """passes=1, integrate: the tile takes sigma from the blend's sums; same tensor, same sigma to rounding."""
+    n, H = 24, None
+    sc = AdaptiveScales(rho_max=4.0, noise_window=16.0, passes=1, truncate=3.0, scale_window=1.0)
+    H = sc.halo()
+    vol = _tubes(n + 2 * H)
+    sup = np.ones_like(vol)
+    sup[:, :, : (n + 2 * H) // 3] = 0
+    origin = (-H, -H, -H)
+    got = {}
+    S = AD.adaptive_tensor_block(vol, sc, gaussian_filter=sgf, tensor_dtype=np.float32, xp=np, maps=got, margin=H,
+                                 support=sup, origin=origin)
+    block, bsup, m, sig, rho, _ = AD.tile_scales(vol, sc, sgf, np, margin=H, support=sup, origin=origin, sigma=True)
+    m = m if all(k > 2 * m for k in block.shape) else 0
+    inner = tuple(slice(m, k - m) for k in block.shape)
+    off = (vol.shape[0] - block.shape[0]) // 2
+    ref = AD.tensor_from_scales(block, sig[inner], rho[inner], sc, gaussian_filter=sgf, tensor_dtype=np.float32,
+                                xp=np, margin=m, support=bsup, origin=tuple(o + off for o in origin))
+    place = tuple(slice(off, off + k) for k in block.shape)
+    np.testing.assert_array_equal(S[(slice(None), *place)], ref)
+    core = tuple(slice(off + i.start, off + i.stop) for i in inner)
+    rel = np.abs(got["sigma"][core] / sig[inner] - 1)
+    assert rel.max() < 1e-5
+    assert np.isnan(got["sigma"][:off]).all()
+
+
+@pytest.mark.parametrize("gstride", [2, 4])
+def test_lattice_scales_close_to_full_resolution(gstride):
+    """gradient_stride: wide smooth tubes (sigma near 3.5, so the large scales carry the tensor), a support
+    face through the core, rho varying 2 to 16: tensor, direction and sigma against full resolution.
+    Measured: direction at most 0.14 deg, sigma 0.3 % and the tensor 0.45 % at the 99th percentile."""
+    sc1 = AdaptiveScales(rho_max=16.0, passes=1, truncate=3.0, scale_window=1.0)
+    sc2 = AdaptiveScales(rho_max=16.0, passes=1, truncate=3.0, scale_window=1.0, gradient_stride=gstride)
+    m, n = AD.blend_halo(sc1) + 16, 24
+    vol = sgf(_tubes(n + 2 * m, radius=9.0, spacing=30.0), 3.0).astype(np.float32)
+    sup = np.ones_like(vol)
+    sup[:, :, : vol.shape[2] // 2 - 4] = 0
+    rng = np.random.default_rng(2)
+    rho = sgf(np.exp(rng.uniform(np.log(2.0), np.log(16.0), (n, n, n))), 2.0).astype(np.float32)
+    a, b = {}, {}
+    S1 = AD.tensor_from_scales(vol, None, rho, sc1, gaussian_filter=sgf, tensor_dtype=np.float32, xp=np, margin=m,
+                               support=sup, origin=(5, 6, 7), sigma_out=a)
+    S2 = AD.tensor_from_scales(vol, None, rho, sc2, gaussian_filter=sgf, tensor_dtype=np.float32, xp=np, margin=m,
+                               support=sup, origin=(5, 6, 7), sigma_out=b)
+    inner = (slice(None),) + (slice(m, m + n),) * 3
+    S1, S2 = S1[inner], S2[inner]
+    sel = sup[(slice(m, m + n),) * 3] > 0
+    ang = _angles(S1, S2, sel)
+    rel = np.abs(b["sigma"][sel] / a["sigma"][sel] - 1)
+    fro = np.sqrt(((S2 - S1) ** 2).sum(0))[sel] / np.sqrt((S1**2).sum(0))[sel]
+    assert ang.max() < 0.5 and np.percentile(rel, 99) < 0.01 and np.percentile(fro, 99) < 0.02
