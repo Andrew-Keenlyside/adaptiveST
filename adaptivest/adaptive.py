@@ -86,6 +86,10 @@ NOISE_WINDOW = 128.0
 #: z-planes per slab of the per-voxel eigen steps: bounds their float64 temporaries.
 SLAB = 16
 
+#: One pass with the integrated tensor: sigma read off the blend's sums (True) or from its own step
+#: beforehand (False, the earlier route; the same numbers to rounding, kept for benchmarks).
+_SIGMA_FROM_BLEND = True
+
 # Tensor component order: [zz, yy, xx, zy, zx, yx].
 _PRODUCTS = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
 
@@ -1776,7 +1780,7 @@ def adaptive_tensor_block(
     # keep the tile.
     whole = (block, support) if (scales.blend_stride > 1 or scales.gradient_stride > 1) else None
     # One pass, integrated tensor: sigma is read off the blend's own sums, not computed beforehand.
-    fold = scales.passes == 1 and scales.sigma_rule == "integrate"
+    fold = _SIGMA_FROM_BLEND and scales.passes == 1 and scales.sigma_rule == "integrate"
     pv = {} if maps is not None and predicted_variance else None
     block, support, m, sig, rho, share = tile_scales(
         block, scales, gaussian_filter, xp, margin=margin, support=support, origin=origin, crop=crop, variance=pv,
