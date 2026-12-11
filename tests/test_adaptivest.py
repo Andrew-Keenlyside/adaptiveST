@@ -564,3 +564,62 @@ def test_rho_near_the_volume_faces_matches_the_interior():
     centre = np.median(rho[dist >= n // 2 - 8])
     for lo in (0, 8, 16, 24):
         assert np.median(rho[(dist >= lo) & (dist < lo + 8)]) / centre > 0.9
+
+
+def test_predicted_variance_is_off_by_default_and_is_the_grid_variance_at_the_final_rho():
+    """The optional map changes no other output; it is ln V of the grid rhos, interpolated at the returned rho."""
+    vol = _tubes(30, noise=0.2)
+    one = ast.AdaptiveScales(**{**SCALES.as_dict(), "passes": 1})
+    target = np.radians(SCALES.precision_deg) ** 2
+    for sc in (SCALES, one):
+        S0, m0 = ast.adaptive_structure_tensor(vol, sc, return_maps=True, gpu=False)
+        S1, m1 = ast.adaptive_structure_tensor(vol, sc, return_maps=True, gpu=False, predicted_variance=True)
+        assert set(m0) == {"sigma", "rho", "noise"}
+        np.testing.assert_array_equal(S0, S1)
+        for k in m0:
+            np.testing.assert_array_equal(m0[k], m1[k])
+        V = m1["predicted_variance"]
+        assert V.dtype == np.float32 and np.isfinite(V).all() and V.min() > 0 and V.max() <= ad.V_RANDOM
+        top = m1["rho"] >= sc.rho_max * (1 - 1e-6)
+        assert (V[top] >= target * (1 - 1e-4)).all()  # never reached: V above the target
+    # rho_map alone, K a number (reaching the target mid-grid): V is the grid's ln V interpolated in log rho
+    # at the returned rho.
+    grads = ad._gradients(vol, ad.SIGMA0, SCALES.truncate, gaussian_filter, np)
+    K, out = 1e-3 * target / np.median(ad._variance_at(grads, 2, 1e-3, SCALES, gaussian_filter, np)), {}
+    rho = ad.rho_map(vol, SCALES, gaussian_filter, np, kmap=lambda s, k: K, variance=out)
+    np.testing.assert_array_equal(rho, ad.rho_map(vol, SCALES, gaussian_filter, np, kmap=lambda s, k: K))
+    lv = np.stack([np.log(np.maximum(ad._variance_at(grads, k, K, SCALES, gaussian_filter, np), 1e-8))
+                   for k in range(len(SCALES.rho_grid))])
+    lr, x = np.log(SCALES.rho_grid), np.log(rho)
+    k = np.clip(np.searchsorted(lr, x, side="right") - 1, 0, len(lr) - 2)
+    f = (x - lr[k]) / (lr[k + 1] - lr[k])
+    lo, hi = np.take_along_axis(lv, k[None], 0)[0], np.take_along_axis(lv, (k + 1)[None], 0)[0]
+    np.testing.assert_allclose(out["predicted_variance"], np.exp(lo + f * (hi - lo)), rtol=1e-4)
+    inside = (rho > SCALES.rho_grid[0] * 1.01) & (rho < SCALES.rho_max * 0.99)
+    assert abs(np.median(np.log(out["predicted_variance"][inside] / target))) < 0.1  # the search's target
+
+
+def test_tensor_option_returns_the_tensor_whose_eigen_analysis_gives_the_outputs():
+    """Off by default; on, no other output changes, and the returned (Z, Y, X, 6) tensor decomposes into the
+    returned eigenvalues and direction."""
+    vol = _tubes(30, noise=0.2)
+    one = ast.AdaptiveScales(**{**SCALES.as_dict(), "passes": 1})
+    S0, m0 = ast.adaptive_structure_tensor(vol, one, return_maps=True, gpu=False)
+    S1, m1 = ast.adaptive_structure_tensor(vol, one, return_maps=True, gpu=False, tensor=True)
+    assert set(m0) == {"sigma", "rho", "noise"} and set(m1) == {"sigma", "rho", "noise", "tensor"}
+    np.testing.assert_array_equal(S0, S1)
+    for k in m0:
+        np.testing.assert_array_equal(m0[k], m1[k])
+    T = m1["tensor"]
+    assert T.dtype == np.float32 and T.shape == vol.shape + (6,)
+    np.testing.assert_array_equal(T, np.moveaxis(S1, 0, -1))
+    e = ast.eigen(S1)
+    zz, yy, xx, zy, zx, yx = (T[..., i].astype(np.float64) for i in range(6))
+    M = np.stack([np.stack([zz, zy, zx], -1), np.stack([zy, yy, yx], -1), np.stack([zx, yx, xx], -1)], -2)
+    w, v = np.linalg.eigh(M)  # ascending
+    np.testing.assert_allclose(w[..., ::-1], np.moveaxis(e["values"], 0, -1), rtol=1e-5, atol=1e-6 * w.max())
+    d = np.moveaxis(e["direction"], 0, -1).astype(np.float64)
+    ok = np.isfinite(d).all(-1) & ((w[..., 1] - w[..., 0]) > 0.01 * np.abs(w[..., 1]))
+    assert ok.sum() > 100
+    ang = np.degrees(np.arccos(np.clip(np.abs((v[..., :, 0] * d).sum(-1)), 0, 1)))
+    assert ang[ok].max() < 0.1

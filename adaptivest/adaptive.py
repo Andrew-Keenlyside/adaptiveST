@@ -180,12 +180,26 @@ class AdaptiveScales:
     #: rho(x)'s own variation everywhere. "larger": the larger of ``rho(x)`` and ``scale_window * s``;
     #: where the scale's term wins, rho(x) no longer affects the window.
     scale_window_rule: str = "squares"
+    #: Where the noise layer's white noise is drawn. "host" (the default): numpy generators by block of
+    #: the volume, on the CPU. "device": a hash of each voxel's position in the volume, on the GPU (no CPU
+    #: work or transfer per tile); equally independent of the tile, but a different draw.
+    noise_draw: str = "host"
+    #: Lattice step (1, 2 or 4 voxels) the integrated tensor evaluates its larger windows on, as
+    #: ``stride`` does for the scale search: the gradient products are pre-smoothed at d/2 on every d-th
+    #: voxel (aligned to the volume, so tiles agree), smoothed to the window there and interpolated
+    #: linearly back to the voxels. A window of 2.8 voxels or more is eligible (below 8 voxels: at most 2).
+    #: 1 (the default) computes every window at full resolution, unchanged.
+    blend_stride: int = 1
 
     def __post_init__(self):
         if self.passes not in (1, 2):
             raise ValueError(f"passes must be 1 or 2, got {self.passes!r}")
         if self.stride not in (1, 2, 4):
             raise ValueError(f"stride must be 1, 2 or 4, got {self.stride!r}")
+        if self.blend_stride not in (1, 2, 4):
+            raise ValueError(f"blend_stride must be 1, 2 or 4, got {self.blend_stride!r}")
+        if self.noise_draw not in ("host", "device"):
+            raise ValueError(f"noise_draw must be 'host' or 'device', got {self.noise_draw!r}")
         if self.sigma_rule not in SIGMA_RULES:
             raise ValueError(f"sigma_rule must be one of {SIGMA_RULES}, got {self.sigma_rule!r}")
         if not float(self.scale_window) >= 0.0:
@@ -233,6 +247,10 @@ class AdaptiveScales:
         if not d["scale_window"]:
             del d["scale_window"]  # the default leaves the settings (and their hashes) as they were
             del d["scale_window_rule"]  # no window of its own: the rule changes nothing
+        if d["noise_draw"] == "host":
+            del d["noise_draw"]  # the default leaves the settings (and their hashes) as they were
+        if d["blend_stride"] == 1:
+            del d["blend_stride"]  # the default leaves the settings (and their hashes) as they were
         return d
 
     @classmethod
@@ -264,6 +282,8 @@ class AdaptiveScales:
             sigma_rule=str(d.get("sigma_rule", "select")),
             scale_window=float(d.get("scale_window") or 0.0),
             scale_window_rule=str(d.get("scale_window_rule", "squares")),
+            noise_draw=str(d.get("noise_draw", "host")),
+            blend_stride=int(d.get("blend_stride", 1)),
         )
 
 
@@ -680,6 +700,29 @@ def _lattice_up(a, shape, d, xp):
     return a.astype(xp.float32, copy=False)
 
 
+def _lattice_up_at(a, offset, n, d, xp):
+    """*a* (values at every *d*-th voxel from the lattice's node 0) at the voxels ``offset + [0, n)`` (per axis,
+    in voxels from node 0) by separable linear interpolation (edges clamped)."""
+    a = xp.asarray(a, dtype=xp.float32)
+    for ax in range(a.ndim):
+        m = a.shape[ax]
+        pos = (int(offset[ax]) + np.arange(int(n[ax]))) / float(d)
+        i0 = np.clip(np.floor(pos).astype(np.int64), 0, m - 1)
+        i1 = np.minimum(i0 + 1, m - 1)
+        w = np.clip(pos - i0, 0.0, 1.0).astype(np.float32)
+        wsh = [1] * a.ndim
+        wsh[ax] = int(n[ax])
+        w = xp.asarray(w.reshape(wsh))
+        a = xp.take(a, xp.asarray(i0), axis=ax) * (1.0 - w) + xp.take(a, xp.asarray(i1), axis=ax) * w
+    return a.astype(xp.float32, copy=False)
+
+
+def _lattice_reach(r, d, truncate):
+    """Voxels the lattice route at window *r*, step *d*, reads beyond a voxel: one cell of interpolation and
+    of alignment, the lattice smoothing, and the pre-smoothing at d/2."""
+    return 2 * d + _radius(math.sqrt(r * r - (d / 2.0) ** 2) / d, truncate) * d + _radius(d / 2.0, truncate)
+
+
 def _lattice_products(grads, d, truncate, gaussian_filter, xp, support=None):
     """The 6 gradient products smoothed at d/2 and kept at every *d*-th voxel (shared by every window on that lattice)."""
     out = []
@@ -714,6 +757,27 @@ def _inset(a, m):
     return a[(slice(m, -m),) * a.ndim]
 
 
+def _variance_at_rho(lvs, lr, lrho, focus, xp):
+    """``exp`` of ``ln V`` (*lvs*: one array per grid rho searched, over the *focus* inset) interpolated
+    linearly in ``log rho`` at *lrho*, as the search interpolates; float32, NaN outside the inset."""
+    x = _inset(lrho, focus)
+    if len(lvs) == 1:
+        lv = lvs[0]
+    else:
+        x = xp.clip(x, float(lr[0]), float(lr[len(lvs) - 1]))
+        lv = xp.zeros(x.shape, dtype=xp.float32)
+        for k in range(len(lvs) - 1):
+            lo, hi = float(lr[k]), float(lr[k + 1])
+            inside = (x >= lo) & ((x < hi) | (k == len(lvs) - 2))
+            f = ((x - lo) / (hi - lo)).astype(xp.float32)
+            lv = xp.where(inside, lvs[k] + f * (lvs[k + 1] - lvs[k]), lv)
+    m = int(focus)
+    whole = m <= 0 or any(n <= 2 * m for n in lrho.shape)
+    out = xp.full(lrho.shape, xp.nan, dtype=xp.float32)
+    out[(slice(None) if whole else slice(m, -m),) * out.ndim] = xp.exp(lv)
+    return out
+
+
 def rho_map(
     block,
     scales: AdaptiveScales,
@@ -725,6 +789,7 @@ def rho_map(
     early_stop=True,
     focus=0,
     support=None,
+    variance=None,
 ):
     """rho(x) (voxels): at :data:`SIGMA0` when *sigma* is None, else with each voxel's derivative scale
     ``sigma(x)`` (V blended between the grid sigmas).
@@ -736,6 +801,11 @@ def rho_map(
     later rhos cannot change a voxel that has, so there the result is the same
     either way. Outside that inset the result is not used. *support* limits the
     gradients and their averages to the supported voxels.
+
+    *variance*, a dict, receives ``predicted_variance`` when given: the smoothed V (radians^2) at the
+    returned rho, its log interpolated in ``log rho`` between the grid rhos as the search interpolates
+    (NaN outside the *focus* inset). It is ``precision_deg^2`` where the search crossed it, before log rho
+    is smoothed; larger where it never did (rho at the grid's top), smaller where the first rho reached it.
     """
     t = scales.truncate
     if sigma is None:
@@ -749,6 +819,7 @@ def rho_map(
     target = 2.0 * math.log(math.radians(scales.precision_deg))
     lr = np.log(np.asarray(scales.rho_grid, float))
     lrho, prev = None, None
+    lvs = [] if variance is not None else None  # ln V at each grid rho searched, inside the focus inset
     pre = {}  # (source, step) -> that source's products on the lattice, shared by every window on it
     fused = _fused(xp)
     for k in range(len(lr)):
@@ -809,11 +880,17 @@ def rho_map(
                 f = xp.clip((prev - target) / xp.maximum(prev - lv, 1e-12), 0.0, 1.0)
                 lrho = xp.where(new, float(lr[k - 1]) + f * float(lr[k] - lr[k - 1]), lrho)
         prev = lv
+        if lvs is not None:
+            lvs.append(xp.ascontiguousarray(_inset(lv, focus)))
         if early_stop and not bool(xp.isnan(_inset(lrho, focus)).any()):
             break
     del sources, prev, pre
     lrho = xp.where(xp.isnan(lrho), float(lr[-1]), lrho)
-    return xp.exp(gaussian_filter(lrho, RHO_SMOOTH, mode="nearest", truncate=t))
+    lrho = gaussian_filter(lrho, RHO_SMOOTH, mode="nearest", truncate=t)
+    if lvs is not None:
+        variance["predicted_variance"] = _variance_at_rho(lvs, lr, lrho, focus, xp)
+        del lvs
+    return xp.exp(lrho)
 
 
 def _windowed_energy(E, wr, scales: AdaptiveScales, gaussian_filter, xp, fused):
@@ -842,7 +919,9 @@ def _windowed_energy(E, wr, scales: AdaptiveScales, gaussian_filter, xp, fused):
     return acc
 
 
-def sigma_integrated(block, rho, scales: AdaptiveScales, gaussian_filter, xp, *, early_stop=True, focus=0, support=None):
+def sigma_integrated(
+    block, rho, scales: AdaptiveScales, gaussian_filter, xp, *, early_stop=True, focus=0, support=None, crop=False
+):
     """sigma(x) (voxels) for ``sigma_rule="integrate"``: the geometric mean of the grid scales s, each
     weighted by the Lindeberg response ``R(s)``, ``s^2 |grad L_s|^2`` averaged over a window of rho(x).
 
@@ -851,7 +930,13 @@ def sigma_integrated(block, rho, scales: AdaptiveScales, gaussian_filter, xp, *,
     *focus* (kept for the call signature of :func:`sigma_map`) change nothing. With
     ``scales.scale_window`` each scale's energy is averaged over that scale's own window
     (:attr:`AdaptiveScales.scale_window_rule`).
+
+    *crop*: sigma is computed only inside the *focus* inset (SIGMA0 outside it), each scale's gradients and
+    energy only on the part of the block that inset reads (its windows, then its own radius): the same
+    values there, for less work and memory. Needs ``stride`` 1 (else the whole block, as without it).
     """
+    if crop and int(focus) > 0 and scales.stride == 1 and all(n > 2 * int(focus) for n in block.shape):
+        return _sigma_integrated_cropped(block, rho, scales, gaussian_filter, xp, int(focus), support)
     t = scales.truncate
     grid = scales.sigma_grid
     wr0 = _log_weights(rho, scales.rho_grid, xp)
@@ -879,10 +964,62 @@ def sigma_integrated(block, rho, scales: AdaptiveScales, gaussian_filter, xp, *,
     return xp.exp(xp.clip(lu, math.log(min(grid)), math.log(max(grid))))
 
 
-def _sigma_step(block, rho, scales: AdaptiveScales, gaussian_filter, xp, **kw):
-    """The sigma step of the chain under the settings' rule."""
-    fn = sigma_integrated if scales.sigma_rule == "integrate" else sigma_map
-    return fn(block, rho, scales, gaussian_filter, xp, **kw)
+def _sigma_integrated_cropped(block, rho, scales, gaussian_filter, xp, focus, support):
+    """:func:`sigma_integrated` inside the *focus* inset only (see its *crop*)."""
+    t = scales.truncate
+    grid = scales.sigma_grid
+    shape = tuple(int(n) for n in block.shape)
+    inner = tuple(slice(focus, n - focus) for n in shape)
+    rho_i = rho[inner]
+    wr0 = _log_weights(rho_i, scales.rho_grid, xp)
+    fused = _fused(xp)
+    num = den = None
+    for s in grid:
+        wr = _scale_weights(rho_i, s, scales, xp, wr0)
+        reach = max((_radius(scales.rho_grid[k], t) for k in wr), default=0)
+        ecrop = _grow(inner, reach, shape)
+        gcrop = _grow(ecrop, _radius(s, t), shape)
+        sup = None if support is None else support[gcrop]
+        gz, gy, gx = _gradients(block[gcrop], s, t, gaussian_filter, xp, sup)
+        if fused:
+            E = _ew("energy")(gz, gy, gx, np.float32(s * s))
+        else:
+            E = (s * s) * (gz * gz + gy * gy + gx * gx)
+        if sup is not None:
+            E = E * sup
+        del gz, gy, gx
+        E = E[_within(ecrop, gcrop)]
+        acc = xp.zeros(rho_i.shape, dtype=xp.float32)
+        for k, w in wr.items():
+            r = scales.rho_grid[k]
+            need = _grow(inner, _radius(r, t), shape)
+            f = gaussian_filter(xp.ascontiguousarray(E[_within(need, ecrop)]), r, mode="nearest", truncate=t)
+            f = xp.ascontiguousarray(f[_within(inner, need)])
+            if fused:
+                _ew("acc")(w, f, acc)
+            else:
+                acc += (w * f).astype(xp.float32)
+            del f
+        del E
+        acc = acc.astype(xp.float64)
+        if num is None:
+            num, den = acc * math.log(s), acc
+        else:
+            num += acc * math.log(s)
+            den += acc
+        del acc
+    lu = xp.where(den > 0, num / xp.where(den > 0, den, 1.0), math.log(SIGMA0))
+    out = xp.full(shape, SIGMA0, dtype=xp.float64)
+    out[inner] = xp.exp(xp.clip(lu, math.log(min(grid)), math.log(max(grid))))
+    return out
+
+
+def _sigma_step(block, rho, scales: AdaptiveScales, gaussian_filter, xp, crop=False, **kw):
+    """The sigma step of the chain under the settings' rule. *crop* (integrate rule only): sigma is
+    computed only inside the *focus* inset, each scale on the crop of the block that inset reads."""
+    if scales.sigma_rule == "integrate":
+        return sigma_integrated(block, rho, scales, gaussian_filter, xp, crop=crop, **kw)
+    return sigma_map(block, rho, scales, gaussian_filter, xp, **kw)
 
 
 def sigma_map(
@@ -1014,7 +1151,8 @@ def scale_maps(
 
 
 def tile_scales(
-    tile, scales: AdaptiveScales, gaussian_filter, xp, *, margin: int = 0, support=None, origin=None
+    tile, scales: AdaptiveScales, gaussian_filter, xp, *, margin: int = 0, support=None, origin=None, crop=False,
+    variance=None,
 ):
     """The noise and the scale maps of a padded tile.
 
@@ -1026,11 +1164,14 @@ def tile_scales(
     noise window's pooling reach (up to *margin*), its support, the margin left,
     and over that block sigma(x), rho(x) and the noise's share of the gradient
     power at :data:`SIGMA0`. The noise and ``K`` are measured over the whole tile.
+    *variance*, a dict, receives the last rho search's ``predicted_variance`` over the block
+    (:func:`rho_map`).
     """
     from .local_noise import KMaps, LocalNoise, pool_reach
 
     tile = xp.asarray(tile, dtype=xp.float32)
-    ln = LocalNoise(tile, scales.rho_max, scales.noise_window, gaussian_filter, xp, origin=origin)
+    ln = LocalNoise(tile, scales.rho_max, scales.noise_window, gaussian_filter, xp, origin=origin,
+                    draw=scales.noise_draw)
     noisy = tile + ln.layer()
     share = ln.share()
     del ln
@@ -1070,9 +1211,10 @@ def tile_scales(
         km.prepare([SIGMA0])
         _free(xp)
         rho = rho_map(
-            block, scales, gaussian_filter, xp, kmap=kmap, focus=max(0, m - _radius(RHO_SMOOTH, t)), support=sup
+            block, scales, gaussian_filter, xp, kmap=kmap, focus=max(0, m - _radius(RHO_SMOOTH, t)), support=sup,
+            variance=variance,
         )
-        sig = _sigma_step(block, rho, scales, gaussian_filter, xp, focus=max(0, m), support=sup)
+        sig = _sigma_step(block, rho, scales, gaussian_filter, xp, focus=max(0, m), support=sup, crop=crop)
         return block, sup, m, sig, rho, share
     halo = chain_halo(scales.rho_max, t)
     f1, f2 = max(0, halo - smooth), max(0, halo - _radius(RHO_SMOOTH, t))
@@ -1095,7 +1237,7 @@ def tile_scales(
     _free(xp)
     km.prepare(need)
     _free(xp)
-    rho = rho_map(block, scales, gaussian_filter, xp, sigma=sig2, kmap=kmap, focus=f2, support=sup)
+    rho = rho_map(block, scales, gaussian_filter, xp, sigma=sig2, kmap=kmap, focus=f2, support=sup, variance=variance)
     del sig2
     return block, sup, int(margin) - P, sig, rho, share
 
@@ -1132,13 +1274,17 @@ def blend_halo(scales: AdaptiveScales) -> int:
     return _radius(max(scales.sigma_grid), t) + _radius(max(scales.rho_grid), t)
 
 
-def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, xp, inner, shape, support):
+def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, xp, inner, shape, support, origin=None):
     """``sigma_rule="integrate"``: ``sum_s s^2 S(s, rho(x)) / sum_s s^2 tr S(s, rho(x))`` over every grid
     sigma, each ``S`` blended between the neighbouring grid rho. A scale's share of the result is its share
     of the windowed Lindeberg response ``R(s) = s^2 tr S(s, rho)``, and its direction enters trace-
     normalised. *sigma* is not used except that a NaN there, as in rho, gives a zero tensor. With
-    ``scales.scale_window`` scale ``s`` has its own window (:attr:`AdaptiveScales.scale_window_rule`)."""
+    ``scales.scale_window`` scale ``s`` has its own window (:attr:`AdaptiveScales.scale_window_rule`).
+    With ``scales.blend_stride`` above 1, a window whose lattice route fits in the block's margin is
+    computed on its lattice (aligned to the volume by *origin*, the block's first voxel there)."""
     t = scales.truncate
+    org = (0,) * len(shape) if origin is None else tuple(int(o) for o in origin)
+    room = min(min(i.start, n - i.stop) for i, n in zip(inner, shape))
     rho = _at_least_f32(xp.asarray(rho), xp)
     ok = xp.isfinite(rho) & xp.isfinite(_at_least_f32(xp.asarray(sigma), xp))
     rho = xp.where(ok, rho, xp.nan)
@@ -1153,11 +1299,56 @@ def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, 
             pairs = [(k, w) for k, w in wr.items() if bool(w.any())]
             if not pairs:
                 continue
-            reach = max(_radius(scales.rho_grid[k], t) for k, _ in pairs)
+            step = {}
+            for k, _ in pairs:
+                d = _step(scales.rho_grid[k], scales.blend_stride)
+                if d > 1 and _lattice_reach(scales.rho_grid[k], d, t) + _radius(s, t) > room:
+                    d = 1  # the lattice route would read beyond the block: full resolution
+                step[k] = d
+            reach = max(
+                _radius(scales.rho_grid[k], t) if step[k] == 1 else _lattice_reach(scales.rho_grid[k], step[k], t)
+                for k, _ in pairs
+            )
             crop = _grow(_grow(inner, reach, shape), _radius(s, t), shape)
             sup = None if support is None else support[crop]
             grads = _gradients(block[crop], s, t, gaussian_filter, xp, sup)
+            lat = {}
             for k, wrk in pairs:
+                d = step[k]
+                if d > 1:
+                    r = scales.rho_grid[k]
+                    if d not in lat:
+                        # The lattice: nodes on volume positions that are multiples of d, covering inner
+                        # with every window of this step on it; the products pre-smoothed around it.
+                        far = max(_lattice_reach(scales.rho_grid[j], d, t) for j, e in step.items() if e == d)
+                        far -= _radius(d / 2.0, t)
+                        lreg = _grow(inner, far - d, shape)
+                        lreg = tuple(
+                            slice(max(0, a.start - ((o + a.start) % d)), a.stop) for a, o in zip(lreg, org)
+                        )
+                        preg = _grow(lreg, _radius(d / 2.0, t), shape)
+                        g = tuple(xp.ascontiguousarray(gr[_within(preg, crop)]) for gr in grads)
+                        sp = None if support is None else support[preg]
+                        pre = []
+                        for pp, qq in _PRODUCTS:
+                            prod = g[pp] * g[qq]
+                            if sp is not None:
+                                prod = prod * sp
+                            sm = gaussian_filter(prod, d / 2.0, mode="nearest", truncate=t)
+                            pre.append(xp.ascontiguousarray(sm[_within(lreg, preg)][::d, ::d, ::d]))
+                            del sm, prod
+                        del g, sp
+                        lat[d] = (pre, lreg)
+                    pre, lreg = lat[d]
+                    off = tuple(i.start - l.start for i, l in zip(inner, lreg))
+                    S = xp.stack([
+                        _lattice_up_at(_lattice_smooth(a, r, d, t, gaussian_filter), off, core, d, xp) for a in pre
+                    ])
+                    w = ((s * s) * wrk).astype(xp.float32)
+                    acc += w[None] * S
+                    tot += w * (S[0] + S[1] + S[2])
+                    del S, w
+                    continue
                 need = _grow(inner, _radius(scales.rho_grid[k], t), shape)
                 S = _tensor(
                     tuple(gr[_within(need, crop)] for gr in grads),
@@ -1172,7 +1363,7 @@ def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, 
                 acc += w[None] * S
                 tot += w * (S[0] + S[1] + S[2])
                 del S, w
-            del grads
+            del grads, lat
     acc *= (xp.where(tot > 0, 1.0 / xp.where(tot > 0, tot, 1.0), 0.0)).astype(xp.float32)[None]
     out = xp.zeros((6,) + shape, dtype=tensor_dtype)
     out[(slice(None), *inner)] = acc
@@ -1190,6 +1381,7 @@ def tensor_from_scales(
     xp=None,
     margin: int = 0,
     support=None,
+    origin=None,
 ):
     """``S`` ``(6, *block.shape)`` at *tensor_dtype* from given scale maps: the blend step alone.
 
@@ -1245,7 +1437,9 @@ def tensor_from_scales(
         raise ValueError(f"scale maps {tuple(sigma.shape)} do not cover the block {shape} without margin {m}")
     # Stored maps may be float16: weigh them at float32 at least.
     if scales.sigma_rule == "integrate":
-        return _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, xp, inner, shape, support)
+        return _integrated_blend(
+            block, sigma, rho, scales, gaussian_filter, tensor_dtype, xp, inner, shape, support, origin
+        )
     ws = _log_weights(_at_least_f32(xp.asarray(sigma), xp), scales.sigma_grid, xp)
     wr = _log_weights(_at_least_f32(xp.asarray(rho), xp), scales.rho_grid, xp)
     acc = xp.zeros((6,) + tuple(s.stop - s.start for s in inner), dtype=xp.float32)
@@ -1290,11 +1484,14 @@ def adaptive_tensor_block(
     margin: int = 0,
     support=None,
     origin=None,
+    crop: bool = False,
+    predicted_variance: bool = False,
 ):
     """``S`` (6, *block.shape) at *tensor_dtype*: the tensor at each voxel's own (sigma, rho), blended.
 
     *maps*, a dict, receives ``rho``, ``sigma`` and ``noise`` (the noise's share
-    of the gradient power at :data:`SIGMA0`) when given. *margin* (voxels) is
+    of the gradient power at :data:`SIGMA0`) when given, and with *predicted_variance*
+    also ``predicted_variance``: V at the final rho (:func:`rho_map`). *margin* (voxels) is
     context only: the tensor is computed for the block without it (zero there),
     each (sigma, rho) pair only where that part uses it. *support* (0/1, the
     block's shape) restricts every gradient and every average to the supported
@@ -1303,19 +1500,36 @@ def adaptive_tensor_block(
     """
     xp = _xp_of(block) if xp is None else xp
     full = tuple(int(n) for n in block.shape)
+    # With lattice windows the blend reads the whole margin (the noise pooling's too): keep the tile.
+    whole = (block, support) if scales.blend_stride > 1 else None
+    pv = {} if maps is not None and predicted_variance else None
     block, support, m, sig, rho, share = tile_scales(
-        block, scales, gaussian_filter, xp, margin=margin, support=support, origin=origin
+        block, scales, gaussian_filter, xp, margin=margin, support=support, origin=origin, crop=crop, variance=pv
     )
     off = (full[0] - block.shape[0]) // 2
     shape = tuple(int(n) for n in block.shape)
     if maps is not None:
-        for key, a in (("rho", rho), ("sigma", sig), ("noise", share)):
+        extra = () if pv is None else (("predicted_variance", pv.pop("predicted_variance")),)
+        for key, a in (("rho", rho), ("sigma", sig), ("noise", share)) + extra:
             out = xp.full(full, xp.nan, dtype=xp.float32)
             out[tuple(slice(off, off + n) for n in shape)] = a
             maps[key] = out
     del share
     m = m if all(n > 2 * m for n in shape) else 0
     inner = tuple(slice(m, n - m) for n in shape)
+    bo = None if origin is None else tuple(int(o) + off for o in origin)
+    if whole is not None and m > 0:
+        # The blend on the whole tile, its maps the same core: S lands where it would have.
+        wb, ws = whole
+        wb = xp.asarray(wb, dtype=xp.float32)
+        ws = None if ws is None else xp.asarray(ws, dtype=xp.float32)
+        S = tensor_from_scales(
+            wb, sig[inner], rho[inner], scales, gaussian_filter=gaussian_filter, tensor_dtype=tensor_dtype,
+            xp=xp, margin=m + off, support=ws, origin=origin,
+        )
+        del rho, sig, wb, ws, whole
+        return S
+    del whole
     S = tensor_from_scales(
         block,
         sig[inner],
@@ -1326,6 +1540,7 @@ def adaptive_tensor_block(
         xp=xp,
         margin=m,
         support=support,
+        origin=bo,
     )
     del rho, sig
     if shape == full:
@@ -1468,6 +1683,8 @@ def adaptive_structure_tensor(
     chunk: int | str | None = "auto",
     gpu: bool | None = None,
     return_maps: bool = False,
+    predicted_variance: bool = False,
+    tensor: bool = False,
 ):
     """The structure tensor at each voxel's own ``(sigma, rho)``: ``(6, Z, Y, X)`` float32 on the host.
 
@@ -1502,14 +1719,21 @@ def adaptive_structure_tensor(
         None: the GPU when cupy sees one, else the CPU. True: the GPU. False: the CPU.
     return_maps : bool
         Also return the maps.
+    predicted_variance : bool
+        With *return_maps*, the maps also hold ``predicted_variance``: the predicted angular
+        variance (radians^2) the rho search reads at the final rho (:func:`rho_map`).
+    tensor : bool
+        With *return_maps*, the maps also hold ``tensor``: the returned tensor *S* itself (the one
+        :func:`adaptivest.eigen` decomposes), components last, ``(Z, Y, X, 6)`` float32, in the order of
+        :data:`COMPONENTS` (zz, yy, xx, zy, zx, yx). Nothing else changes.
 
     Returns
     -------
     S : numpy.ndarray
         ``(6, Z, Y, X)`` float32 in the order of :data:`COMPONENTS`.
     maps : dict of numpy.ndarray
-        With *return_maps* only: ``sigma``, ``rho`` and ``noise``, each ``(Z, Y, X)``
-        float32, NaN outside the mask.
+        With *return_maps* only: ``sigma``, ``rho`` and ``noise`` (and ``predicted_variance``),
+        each ``(Z, Y, X)`` float32, NaN outside the mask.
     """
     from .tensor import backend
 
@@ -1518,7 +1742,7 @@ def adaptive_structure_tensor(
     gpu = xp is not np
     shape = tuple(int(n) for n in volume.shape)
     H = scales.halo()
-    keys = ("sigma", "rho", "noise")
+    keys = ("sigma", "rho", "noise") + (("predicted_variance",) if predicted_variance else ())
 
     def run(chunk):
         S = np.zeros((6,) + shape, np.float32)
@@ -1540,6 +1764,7 @@ def adaptive_structure_tensor(
                 margin=H,
                 support=_support(mask, threshold, pad, origin, size, H, xp),
                 origin=tuple(int(o) - H for o in origin),
+                predicted_variance=predicted_variance,
             )
             core = tuple(slice(H, H + n) for n in size)
             Sc = St[(slice(None), *core)]
@@ -1553,6 +1778,8 @@ def adaptive_structure_tensor(
             del pad, St, Sc, got
             if gpu:
                 xp.get_default_memory_pool().free_all_blocks()
+        if return_maps and tensor:
+            maps["tensor"] = np.ascontiguousarray(np.moveaxis(S, 0, -1))
         return (S, maps) if return_maps else S
 
     return _over_chunks(volume, scales, chunk, xp, run)

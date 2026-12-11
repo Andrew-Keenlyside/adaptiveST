@@ -136,6 +136,52 @@ def white_noise(origin, shape) -> np.ndarray:
     return out
 
 
+_DEVICE_NOISE = {}
+
+_DEVICE_NOISE_SRC = r"""
+__device__ __forceinline__ unsigned long long mix64(unsigned long long z) {
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+extern "C" __global__ void draw(float* out, const long long n, const long long z0, const long long y0,
+                                const long long x0, const long long ny, const long long nx,
+                                const unsigned long long seed) {
+    long long i = blockDim.x * (long long)blockIdx.x + threadIdx.x;
+    if (i >= n) return;
+    long long x = i % nx, r = i / nx, y = r % ny, z = r / ny;
+    unsigned long long key = ((unsigned long long)(z + z0 + (1LL << 20)) << 42)
+                           ^ ((unsigned long long)(y + y0 + (1LL << 20)) << 21)
+                           ^ (unsigned long long)(x + x0 + (1LL << 20));
+    unsigned long long h = mix64(key ^ mix64(seed));
+    unsigned long long g = mix64(h ^ 0xD1B54A32D192ED03ULL);
+    // two uniforms in (0, 1] and [0, 1), 53 bits each; Box-Muller, one normal per voxel
+    double u1 = ((h >> 11) + 1.0) * (1.0 / 9007199254740992.0);
+    double u2 = (g >> 11) * (1.0 / 9007199254740992.0);
+    out[i] = (float)(sqrt(-2.0 * log(u1)) * cospi(2.0 * u2));
+}"""
+
+
+def white_noise_device(origin, shape, seed: int = SEED):
+    """Unit white noise (a cupy float32 array of *shape*) for the voxels ``[origin, origin + shape)`` of a
+    volume, drawn on the GPU: each voxel's value is a hash of its position in the volume (and *seed*), turned
+    into a normal by Box-Muller. Like :func:`white_noise` it depends only on the position, never on the tile;
+    it is a different draw from :func:`white_noise` (not the same numbers). Coordinates up to 2^20 from 0."""
+    import cupy as cp
+
+    if "k" not in _DEVICE_NOISE:
+        _DEVICE_NOISE["k"] = cp.RawKernel(_DEVICE_NOISE_SRC, "draw")
+    shape = tuple(int(n) for n in shape)
+    out = cp.empty(shape, dtype=cp.float32)
+    n = out.size
+    z0, y0, x0 = (int(o) for o in origin)
+    _DEVICE_NOISE["k"](((n + 255) // 256,), (256,),
+                       (out, np.int64(n), np.int64(z0), np.int64(y0), np.int64(x0), np.int64(shape[1]),
+                        np.int64(shape[2]), np.uint64(int(seed) & 0xFFFFFFFFFFFFFFFF)))
+    return out
+
+
 def _ndi(xp):
     if xp is np:
         import scipy.ndimage as ndi
@@ -228,9 +274,12 @@ class LocalNoise:
     array per tile.
     """
 
-    def __init__(self, tile, rho_max, noise_window, gaussian_filter, xp, origin=None):
+    def __init__(self, tile, rho_max, noise_window, gaussian_filter, xp, origin=None, draw="host"):
         ndi = _ndi(xp)
         self.origin = None if origin is None else tuple(int(o) for o in origin)
+        if draw not in ("host", "device"):
+            raise ValueError(f"draw must be 'host' or 'device', got {draw!r}")
+        self.draw = draw
         W = float(noise_window)
         c, L = cell(W), subwindow(W)
         self.xp, self.c, self.shape = xp, c, tuple(int(n) for n in tile.shape)
@@ -297,7 +346,9 @@ class LocalNoise:
     def layer(self):
         """One draw of the tile's local noise (the tile's shape)."""
         xp = self.xp
-        if self.origin is None:
+        if self.draw == "device" and xp is not np:
+            white = white_noise_device(self.origin or (0, 0, 0), self.pshape)
+        elif self.origin is None:
             white = np.random.default_rng(SEED).standard_normal(self.pshape, dtype=np.float32)
         else:
             white = white_noise(self.origin, self.pshape)
