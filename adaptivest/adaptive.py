@@ -344,6 +344,42 @@ def _xp_of(a):
 _ORDERS = ([1, 0, 0], [0, 1, 0], [0, 0, 1])
 
 
+def _filter1d_of(gaussian_filter):
+    """The 1-D Gaussian filter of the module *gaussian_filter* comes from (scipy's or cupyx's own), else None."""
+    import scipy.ndimage as sn
+
+    if gaussian_filter is sn.gaussian_filter:
+        return sn.gaussian_filter1d
+    try:
+        import cupyx.scipy.ndimage as cn
+    except ImportError:  # pragma: no cover - CPU-only installs
+        return None
+    return cn.gaussian_filter1d if gaussian_filter is cn.gaussian_filter else None
+
+
+def _derivatives(v, s, truncate, gaussian_filter, smooth):
+    """``[v smoothed (when *smooth*),] d/dz, d/dy, d/dx`` of *v* at derivative scale *s* (``mode="nearest"``).
+
+    ``gaussian_filter`` filters one axis after the other (z, y, x); the four results share their first
+    passes (the z smoothing for three of them, then the y smoothing for two), so with scipy's or cupyx's own
+    filter they are made from 9 one-axis passes instead of 12, each the same pass on the same input: the
+    same numbers. Any other *gaussian_filter* is called once per result."""
+    f1 = _filter1d_of(gaussian_filter)
+    if f1 is None or int(float(truncate) * float(s) + 0.5) <= 0:
+        out = [gaussian_filter(v, s, order=o, mode="nearest", truncate=truncate) for o in _ORDERS]
+        return ([gaussian_filter(v, s, mode="nearest", truncate=truncate)] if smooth else []) + out
+    k = dict(mode="nearest", truncate=truncate)
+    P = f1(v, s, axis=0, **k)
+    Q = f1(P, s, axis=1, **k)
+    gx = f1(Q, s, axis=2, order=1, **k)
+    g0 = f1(Q, s, axis=2, **k) if smooth else None
+    del Q
+    gy = f1(f1(P, s, axis=1, order=1, **k), s, axis=2, **k)
+    del P
+    gz = f1(f1(f1(v, s, axis=0, order=1, **k), s, axis=1, **k), s, axis=2, **k)
+    return ([g0] if smooth else []) + [gz, gy, gx]
+
+
 def _gradients(vol, s, truncate, gaussian_filter, xp, support=None):
     """``(gz, gy, gx)`` at derivative scale *s*, float32.
 
@@ -355,18 +391,16 @@ def _gradients(vol, s, truncate, gaussian_filter, xp, support=None):
     """
     v = xp.asarray(vol, dtype=xp.float32)
     if support is None:
-        return tuple(gaussian_filter(v, s, order=o, mode="nearest", truncate=truncate) for o in _ORDERS)
+        return tuple(_derivatives(v, s, truncate, gaussian_filter, False))
     m = xp.asarray(support, dtype=xp.float32)
-    mv = m * v
-    c = gaussian_filter(m, s, mode="nearest", truncate=truncate)
-    cv = gaussian_filter(mv, s, mode="nearest", truncate=truncate)
+    c, *dc = _derivatives(m, s, truncate, gaussian_filter, True)
     ok = c > 1e-3
     inv2 = xp.where(ok, 1.0 / xp.where(ok, c, 1.0) ** 2, 0.0).astype(xp.float32)
+    del ok
+    cv, *dv = _derivatives(m * v, s, truncate, gaussian_filter, True)
     out = []
-    for o in _ORDERS:
-        dv = gaussian_filter(mv, s, order=o, mode="nearest", truncate=truncate)
-        dc = gaussian_filter(m, s, order=o, mode="nearest", truncate=truncate)
-        out.append(((dv * c - cv * dc) * inv2).astype(xp.float32))
+    for a, b in zip(dv, dc):
+        out.append(((a * c - cv * b) * inv2).astype(xp.float32))
     return tuple(out)
 
 
@@ -1464,20 +1498,13 @@ def _lattice_gradients(mv, m, s, d, truncate, gaussian_filter, xp):
     every d-th voxel: :func:`_gradients` with the remaining ``sqrt(s^2 - (d/2)^2) / d`` lattice steps."""
     sl = math.sqrt(s * s - (d / 2.0) ** 2) / d
     if m is None:
-        return tuple(
-            (gaussian_filter(mv, sl, order=o, mode="nearest", truncate=truncate) / d).astype(xp.float32)
-            for o in _ORDERS
-        )
-    c = gaussian_filter(m, sl, mode="nearest", truncate=truncate)
-    cv = gaussian_filter(mv, sl, mode="nearest", truncate=truncate)
+        return tuple((a / d).astype(xp.float32) for a in _derivatives(mv, sl, truncate, gaussian_filter, False))
+    c, *dc = _derivatives(m, sl, truncate, gaussian_filter, True)
     ok = c > 1e-3
     inv2 = xp.where(ok, 1.0 / xp.where(ok, c, 1.0) ** 2, 0.0).astype(xp.float32) / np.float32(d)
-    out = []
-    for o in _ORDERS:
-        dv = gaussian_filter(mv, sl, order=o, mode="nearest", truncate=truncate)
-        dc = gaussian_filter(m, sl, order=o, mode="nearest", truncate=truncate)
-        out.append(((dv * c - cv * dc) * inv2).astype(xp.float32))
-    return tuple(out)
+    del ok
+    cv, *dv = _derivatives(mv, sl, truncate, gaussian_filter, True)
+    return tuple(((a * c - cv * b) * inv2).astype(xp.float32) for a, b in zip(dv, dc))
 
 
 class _BlendLevel:

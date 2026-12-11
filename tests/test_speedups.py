@@ -222,3 +222,40 @@ def test_cropped_rho_search_is_the_whole_block_search_at_the_core(stride):
     for k in ("rho", "sigma", "noise", "predicted_variance"):
         np.testing.assert_allclose(m1[k], m0[k], rtol=1e-5, err_msg=k)
     np.testing.assert_allclose(S1, S0, rtol=1e-4, atol=1e-6 * float(np.abs(S0).max()))
+
+
+def _ref_gradients(v, m, s, gf, xp):
+    """_gradients as before the passes were shared: one gaussian_filter call per result."""
+    orders = ([1, 0, 0], [0, 1, 0], [0, 0, 1])
+    if m is None:
+        return [gf(v, s, order=o, mode="nearest", truncate=3.0) for o in orders]
+    mv = m * v
+    c = gf(m, s, mode="nearest", truncate=3.0)
+    cv = gf(mv, s, mode="nearest", truncate=3.0)
+    ok = c > 1e-3
+    inv2 = xp.where(ok, 1.0 / xp.where(ok, c, 1.0) ** 2, 0.0).astype(xp.float32)
+    return [((gf(mv, s, order=o, mode="nearest", truncate=3.0) * c - cv * gf(m, s, order=o, mode="nearest",
+                                                                           truncate=3.0)) * inv2).astype(xp.float32)
+            for o in orders]
+
+
+@pytest.mark.parametrize("gpu", [False, True])
+def test_shared_pass_gradients_are_the_same_numbers(gpu):
+    if gpu:
+        cp = pytest.importorskip("cupy")
+        try:
+            cp.cuda.runtime.getDeviceCount()
+        except Exception:  # noqa: BLE001
+            pytest.skip("no GPU")
+        import cupyx.scipy.ndimage as cndi
+        xp, gf = cp, cndi.gaussian_filter
+    else:
+        xp, gf = np, sgf
+    v = xp.asarray(_tubes(40, noise=1.0))
+    m = xp.asarray((_tubes(40, noise=1.0, seed=3) > 0.2).astype(np.float32))
+    for s in (0.5, 1.41, 3.7):
+        for sup in (None, m):
+            got = AD._gradients(v, s, 3.0, gf, xp, sup)
+            ref = _ref_gradients(v, sup, s, gf, xp)
+            for a, b in zip(got, ref):
+                assert a.dtype == b.dtype and bool((a == b).all())
