@@ -48,6 +48,7 @@ neither case do they agree to the bit.
 
 from __future__ import annotations
 
+import functools
 import math
 
 import numpy as np
@@ -108,14 +109,15 @@ def band_edges(rho_max: float, noise_window: float) -> np.ndarray:
     return np.concatenate([[kres], inner, [math.sqrt(3.0) / 2.0 + 1e-6]])
 
 
-def white_noise(origin, shape) -> np.ndarray:
+def white_noise(origin, shape, workers: int = 8) -> np.ndarray:
     """Unit white noise (host float32, *shape*) for the voxels ``[origin, origin + shape)`` of a volume.
 
     The value at a voxel depends only on its position in the volume, never on
     the tile it is read in: the volume is cut into blocks of :data:`DRAW_BLOCK`
     voxels from voxel 0 and each block is drawn by a generator seeded with
     :data:`SEED` and the block's index. *origin* may be negative (a halo beyond
-    the volume's first face).
+    the volume's first face). *workers* threads draw rows of blocks at once (each block has its own
+    generator, so the numbers do not depend on it).
     """
     lo = np.asarray([int(o) for o in origin], dtype=np.int64)
     shape = tuple(int(n) for n in shape)
@@ -123,7 +125,8 @@ def white_noise(origin, shape) -> np.ndarray:
     B = DRAW_BLOCK
     out = np.empty(shape, dtype=np.float32)
     first, last = lo // B, -(-hi // B)
-    for bz in range(int(first[0]), int(last[0])):
+
+    def row(bz):
         for by in range(int(first[1]), int(last[1])):
             for bx in range(int(first[2]), int(last[2])):
                 seed = [SEED, bz + _DRAW_OFFSET, by + _DRAW_OFFSET, bx + _DRAW_OFFSET]
@@ -133,7 +136,25 @@ def white_noise(origin, shape) -> np.ndarray:
                 dst = tuple(slice(int(a - o), int(b - o)) for a, b, o in zip(s, e, lo))
                 src = tuple(slice(int(a - o), int(b - o)) for a, b, o in zip(s, e, b0))
                 out[dst] = blk[src]
+
+    rows = range(int(first[0]), int(last[0]))
+    if int(workers) > 1 and len(rows) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(min(int(workers), len(rows))) as ex:
+            list(ex.map(row, rows))
+    else:
+        for bz in rows:
+            row(bz)
     return out
+
+
+def padded_shape(shape, noise_window: float) -> tuple:
+    """The shape :class:`LocalNoise` works on for a tile of *shape*: each side rounded up to whole cells
+    (:func:`cell`). Its white noise (:func:`white_noise` at the tile's origin) may be drawn ahead and passed
+    in as ``white``."""
+    c = cell(noise_window)
+    return tuple(-(-int(n) // c) * c for n in shape)
 
 
 _DEVICE_NOISE = {}
@@ -182,6 +203,86 @@ def white_noise_device(origin, shape, seed: int = SEED):
     return out
 
 
+_FUSED = {}
+
+_FUSED_SRC = r"""
+extern "C" __global__ void cell_power(const float* band, float* out, const long long nz, const long long ny,
+                                      const long long nx, const int c) {
+    // out (nz/c, ny/c, nx/c): the mean of band^2 over each cell of c^3 voxels
+    long long cz = nz / c, cy = ny / c, cx = nx / c;
+    long long i = blockDim.x * (long long)blockIdx.x + threadIdx.x;
+    if (i >= cz * cy * cx) return;
+    long long x = i % cx, r = i / cx, y = r % cy, z = r / cy;
+    float s = 0.0f;
+    for (int a = 0; a < c; a++)
+        for (int b = 0; b < c; b++) {
+            const float* p = band + ((z * c + a) * ny + (y * c + b)) * nx + x * c;
+            for (int e = 0; e < c; e++) s += p[e] * p[e];
+        }
+    out[i] = s / (float)(c * c * c);
+}
+extern "C" __global__ void up_axpy(const float* fld, const float* a, float* acc,
+                                   const int* iz, const float* wz, const int* iy, const float* wy,
+                                   const int* ix, const float* wx, const long long nz, const long long ny,
+                                   const long long nx, const long long cy, const long long cx,
+                                   const long long sz, const long long sy, const long long sx) {
+    // acc += fld * (a interpolated linearly from its cells to the voxel), one voxel per thread
+    long long i = blockDim.x * (long long)blockIdx.x + threadIdx.x;
+    if (i >= nz * ny * nx) return;
+    long long x = i % nx, r = i / nx, y = r % ny, z = r / ny;
+    const float* p = a + ((long long)iz[z] * cy + iy[y]) * cx + ix[x];
+    float fz = wz[z], fy = wy[y], fx = wx[x];
+    float c00 = p[0] * (1.0f - fx) + p[sx] * fx;
+    float c01 = p[sy] * (1.0f - fx) + p[sy + sx] * fx;
+    float c10 = p[sz] * (1.0f - fx) + p[sz + sx] * fx;
+    float c11 = p[sz + sy] * (1.0f - fx) + p[sz + sy + sx] * fx;
+    float c0 = c00 * (1.0f - fy) + c01 * fy;
+    float c1 = c10 * (1.0f - fy) + c11 * fy;
+    acc[i] += fld[i] * (c0 * (1.0f - fz) + c1 * fz);
+}
+"""
+
+
+def _fused_kernel(name):
+    """The noise stage's fused GPU kernels: ``band_of`` (one band's coefficients, the rest zero, into a given
+    array), ``cell_power`` (mean square per cell) and ``up_axpy`` (add a field times a cell map interpolated to
+    the voxels); compiled once."""
+    import cupy as cp
+
+    if name not in _FUSED:
+        if name == "band_of":
+            _FUSED[name] = cp.ElementwiseKernel(
+                "complex64 F, int32 shell, int32 b", "complex64 out",
+                "out = (shell == b) ? F : complex<float>(0.0f, 0.0f)", "adaptivest_band_of")
+        else:
+            _FUSED[name] = cp.RawModule(code=_FUSED_SRC).get_function(name)
+    return _FUSED[name]
+
+
+def _band_field(F, shell, b, pshape, buf):
+    """Band *b* of the half spectrum *F* back in space (float32, *pshape*): on the GPU the band is written
+    into *buf* (overwritten by the transform); on the CPU ``irfftn(F * (shell == b))``."""
+    if isinstance(F, np.ndarray):
+        return np.fft.irfftn(F * (shell == b), s=pshape, axes=(0, 1, 2)).astype(np.float32)
+    import cupyx.scipy.fft as cfft
+
+    _fused_kernel("band_of")(F, shell, np.int32(b), buf)
+    return cfft.irfftn(buf, s=pshape, axes=(0, 1, 2), overwrite_x=True)
+
+
+def _cell_power(band, c, xp):
+    """The mean of ``band**2`` over each cell of ``c**3`` voxels."""
+    if xp is np or c == 1:
+        return _bsum(band * band, c) / float(c**3)
+    nz, ny, nx = (int(n) for n in band.shape)
+    out = xp.empty((nz // c, ny // c, nx // c), dtype=xp.float32)
+    n = out.size
+    _fused_kernel("cell_power")(((n + 255) // 256,), (256,),
+                                (xp.ascontiguousarray(band), out, np.int64(nz), np.int64(ny), np.int64(nx),
+                                 np.int32(c)))
+    return out
+
+
 def _ndi(xp):
     if xp is np:
         import scipy.ndimage as ndi
@@ -197,6 +298,7 @@ def _bsum(x, c):
     return x.reshape(z, c, y, c, w, c).sum(axis=(1, 3, 5))
 
 
+@functools.lru_cache(maxsize=4096)
 def _expected_min(n: int, m: float) -> float:
     """E[min of *n* Gamma(*m*, 1/*m*)] (mean 1)."""
     from scipy.integrate import quad
@@ -245,7 +347,9 @@ class Upsampler:
     def __init__(self, region, cells, c, xp):
         self.xp = xp
         region = tuple(r if isinstance(r, slice) else slice(0, int(r)) for r in region)
+        self.region, self.cells, self.c = region, tuple(int(m) for m in cells), int(c)
         self.A = [_interp_matrix(r.stop - r.start, int(m), c, xp, r.start) for r, m in zip(region, cells)]
+        self._idx = None
 
     def __call__(self, a):
         xp = self.xp
@@ -253,6 +357,31 @@ class Upsampler:
         a = xp.tensordot(self.A[0], a, axes=(1, 0))
         a = xp.tensordot(self.A[1], a, axes=(1, 1)).transpose(1, 0, 2)
         return xp.tensordot(a, self.A[2], axes=(2, 1))
+
+    def axpy(self, a, fld, acc):
+        """``acc += fld * self(a)`` (in place), on the GPU in one pass without the interpolated map; the
+        same interpolation (to float32 rounding: the products are summed in another order)."""
+        xp = self.xp
+        if xp is np:
+            acc += fld * self(a)
+            return acc
+        if self._idx is None:
+            idx = []
+            for r, m in zip(self.region, self.cells):
+                pos = (np.arange(r.start, r.stop) - (self.c - 1) / 2.0) / self.c
+                i0 = np.clip(np.floor(pos).astype(int), 0, max(m - 2, 0))
+                fr = np.clip(pos - i0, 0.0, 1.0) if m > 1 else np.zeros(len(pos))
+                idx += [xp.asarray(i0.astype(np.int32)), xp.asarray(fr.astype(np.float32))]
+            self._idx = idx
+        nz, ny, nx = (int(n) for n in fld.shape)
+        cz, cy, cx = self.cells
+        steps = (cy * cx if cz > 1 else 0, cx if cy > 1 else 0, 1 if cx > 1 else 0)
+        a = xp.ascontiguousarray(xp.asarray(a, dtype=xp.float32))
+        n = nz * ny * nx
+        _fused_kernel("up_axpy")(((n + 255) // 256,), (256,),
+                                 (xp.ascontiguousarray(fld), a, acc, *self._idx, np.int64(nz), np.int64(ny),
+                                  np.int64(nx), np.int64(cy), np.int64(cx), *(np.int64(v) for v in steps)))
+        return acc
 
 
 def _taper(n: int, w: int, xp):
@@ -274,8 +403,9 @@ class LocalNoise:
     array per tile.
     """
 
-    def __init__(self, tile, rho_max, noise_window, gaussian_filter, xp, origin=None, draw="host"):
+    def __init__(self, tile, rho_max, noise_window, gaussian_filter, xp, origin=None, draw="host", white=None):
         ndi = _ndi(xp)
+        self.white = white
         self.origin = None if origin is None else tuple(int(o) for o in origin)
         if draw not in ("host", "device"):
             raise ValueError(f"draw must be 'host' or 'device', got {draw!r}")
@@ -318,11 +448,12 @@ class LocalNoise:
         gw = lambda a: gaussian_filter(a, sw, mode="nearest", truncate=3.0)  # noqa: E731
         box = lambda a, n: ndi.uniform_filter(a, n, mode="nearest") if n > 1 else a  # noqa: E731
         E = []
+        buf = None if xp is np else xp.empty_like(F)
         for b in range(nb):
-            band = xp.fft.irfftn(F * (shell == b), s=pshape, axes=(0, 1, 2)).astype(xp.float32)
-            E.append(_bsum(band * band, c) / float(c**3))
+            band = _band_field(F, shell, b, pshape, buf)
+            E.append(_cell_power(band, c, xp))
             del band
-        del F
+        del F, buf
         # each sub-window's noise level: its power above the axes' Nyquist frequency, relative to the window's
         ref = sum(E[b] for b in ([b for b in range(nb) if edges[b] >= LEVEL_BAND] or [nb - 1]))
         refsub = box(ref, q)
@@ -346,7 +477,11 @@ class LocalNoise:
     def layer(self):
         """One draw of the tile's local noise (the tile's shape)."""
         xp = self.xp
-        if self.draw == "device" and xp is not np:
+        if self.white is not None:
+            white, self.white = self.white, None
+            if tuple(white.shape) != self.pshape:
+                raise ValueError(f"white noise {tuple(white.shape)} is not the padded tile's {self.pshape}")
+        elif self.draw == "device" and xp is not np:
             white = white_noise_device(self.origin or (0, 0, 0), self.pshape)
         elif self.origin is None:
             white = np.random.default_rng(SEED).standard_normal(self.pshape, dtype=np.float32)
@@ -356,11 +491,12 @@ class LocalNoise:
         Fw = xp.fft.rfftn(white)
         del white
         layer = xp.zeros(self.pshape, dtype=xp.float32)
+        buf = None if xp is np else xp.empty_like(Fw)
         for b in range(self.nb):
-            fld = xp.fft.irfftn(Fw * (self.shell == b), s=self.pshape, axes=(0, 1, 2)).astype(xp.float32)
-            layer += fld * self.up(xp.sqrt(self.Pn[b] / max(self.frac[b], 1e-30)))
+            fld = _band_field(Fw, self.shell, b, self.pshape, buf)
+            self.up.axpy(xp.sqrt(self.Pn[b] / max(self.frac[b], 1e-30)), fld, layer)
             del fld
-        del Fw
+        del Fw, buf
         return layer[tuple(slice(0, n) for n in self.shape)]
 
     def share(self):

@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 from .adaptive import AdaptiveScales, _read_padded, adaptive_tensor_block, eigen_gpu
+from .local_noise import padded_shape, white_noise
 from .tensor import backend, eigen
 
 __all__ = ["stream_maps", "BYTES_PER_PADDED_VOXEL"]
@@ -154,17 +155,24 @@ def stream_maps(
             tissue = tissue[tuple(slice(int(e[0]), int(e[-1]) + 1) for e in ext)]
             origin = tuple(o + int(e[0]) for o, e in zip(origin, ext))
         size = tissue.shape
+        return (origin, size, tissue) + padded(origin, size)
+
+    def padded(origin, size):
+        """The padded image, its support, and the noise layer's white noise drawn ahead (host draw only)."""
         pad = _read_padded(img, origin, size, H)
         sup = None if msk is None else (_read_padded(msk, origin, size, H) != 0).astype(np.float32)
-        return origin, size, tissue, pad, sup
+        white = None
+        if scales.noise_draw == "host":
+            white = white_noise(tuple(o - H for o in origin), padded_shape(pad.shape, scales.noise_window))
+        return pad, sup, white
 
-    def compute(origin, size, tissue, pad, sup):
+    def compute(origin, size, tissue, pad, sup, white):
         """Tensor, scale maps and eigen-analysis of one box; host arrays to store."""
         got = {}
         p = xp.asarray(pad)
         s_ = None if sup is None else xp.asarray(sup)
         S = adaptive_tensor_block(p, scales, gaussian_filter=gf, tensor_dtype=xp.float32, xp=xp, maps=got,
-                                  margin=H, support=s_, origin=tuple(o - H for o in origin))
+                                  margin=H, support=s_, origin=tuple(o - H for o in origin), white=white)
         del p, s_
         core = tuple(slice(H, H + n) for n in size)
         S = xp.ascontiguousarray(S[(slice(None), *core)])
@@ -199,7 +207,8 @@ def stream_maps(
             if not (gpu and type(err).__name__ == "OutOfMemoryError"):
                 raise
         xp.get_default_memory_pool().free_all_blocks()
-        origin, size, tissue, _, _ = item
+        origin, size, tissue = item[:3]
+        del item
         h = [max(1, (n + 1) // 2) for n in size]
         parts = []
         for z in range(0, size[0], h[0]):
@@ -209,9 +218,7 @@ def stream_maps(
                     if not t.any():
                         continue
                     o = (origin[0] + z, origin[1] + y, origin[2] + x)
-                    pad = _read_padded(img, o, t.shape, H)
-                    sup = None if msk is None else (_read_padded(msk, o, t.shape, H) != 0).astype(np.float32)
-                    parts.extend(run_box((o, t.shape, t, pad, sup)))
+                    parts.extend(run_box((o, t.shape, t) + padded(o, t.shape)))
         return parts
 
     def write(parts):

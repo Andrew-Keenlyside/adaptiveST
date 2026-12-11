@@ -89,6 +89,9 @@ SLAB = 16
 #: One pass with the integrated tensor: sigma read off the blend's sums (True) or from its own step
 #: beforehand (False, the earlier route; the same numbers to rounding, kept for benchmarks).
 _SIGMA_FROM_BLEND = True
+#: With sigma from the blend, the rho search computed only where the core's rho reads it (True; the same rho
+#: at the core to rounding) or over the whole block (False, as before; kept for benchmarks).
+_RHO_CROPPED = True
 
 # Tensor component order: [zz, yy, xx, zy, zx, yx].
 _PRODUCTS = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
@@ -945,6 +948,91 @@ def rho_map(
     return xp.exp(lrho)
 
 
+def _rho_map_cropped(block, scales: AdaptiveScales, gaussian_filter, xp, *, kmap, focus, support=None,
+                     variance=None, early_stop=True):
+    """:func:`rho_map` at :data:`SIGMA0` (*sigma* None), each step computed only where rho inside the *focus*
+    inset reads it: log rho is smoothed there from its values within RHO_SMOOTH's radius, which come from V
+    smoothed within V_SMOOTH's radius, from the tensors over the windows' reach. Inside the inset less
+    RHO_SMOOTH's radius (the core the caller reads) rho is :func:`rho_map`'s, to rounding (K is interpolated
+    over a smaller region); elsewhere NaN. *kmap* ``(s, k, sub)`` gives K over *sub* (slices of *block*).
+    Lattice windows (``scales.stride``) are evaluated on the nodes :func:`rho_map` uses."""
+    t = scales.truncate
+    shape = tuple(int(n) for n in block.shape)
+    focus = int(focus)
+    F = tuple(slice(focus, n - focus) for n in shape)  # where log rho is needed (before its smoothing)
+    rv = _grow(F, _radius(V_SMOOTH, t), shape)  # where V is needed before its smoothing (full resolution)
+    steps = [_step(r, scales.stride) for r in scales.rho_grid]
+    dmax = max(steps)
+    reach = max(
+        _radius(r, t) + _radius(V_SMOOTH, t) if d == 1 else _lattice_reach(r, d, t) + d * _radius(V_SMOOTH / d, t)
+        for r, d in zip(scales.rho_grid, steps)
+    )
+    g = _grow(F, reach, shape)
+    g = tuple(slice(a.start - a.start % dmax, a.stop) for a in g)  # lattice nodes where rho_map has them
+    gc = _grow(g, _radius(SIGMA0, t), shape)
+    grads = _gradients(block[gc], SIGMA0, t, gaussian_filter, xp, None if support is None else support[gc])
+    grads = tuple(xp.ascontiguousarray(a[_within(g, gc)]) for a in grads)
+    sup = None if support is None else xp.ascontiguousarray(support[g])
+    gshape = tuple(a.stop - a.start for a in g)
+    target = 2.0 * math.log(math.radians(scales.precision_deg))
+    lr = np.log(np.asarray(scales.rho_grid, float))
+    lrho, prev = None, None
+    lvs = [] if variance is not None else None
+    pre = {}
+    fused = _fused(xp)
+    for k in range(len(lr)):
+        d, r = steps[k], scales.rho_grid[k]
+        if d > 1:
+            if d not in pre:
+                pre[d] = _lattice_products(grads, d, t, gaussian_filter, xp, sup)
+            kk = kmap(SIGMA0, k, g)
+            kk = kk[::d, ::d, ::d] if getattr(kk, "ndim", 0) > 0 else kk
+            S = _lattice_tensor_at(pre[d], r, d, t, gaussian_filter, xp)
+            v = _variance_from(S, kk, scales, gaussian_filter, xp, V_SMOOTH / d)
+            del S, kk
+            v = xp.ascontiguousarray(_lattice_up(v, gshape, d, xp)[_within(F, g)])
+        else:
+            need = _grow(rv, _radius(r, t), shape)
+            S = _tensor(tuple(a[_within(need, g)] for a in grads), r, t, gaussian_filter, xp, xp.float32,
+                        None if sup is None else sup[_within(need, g)])
+            S = xp.ascontiguousarray(S[(slice(None), *_within(rv, need))])
+            v = _variance_from(S, kmap(SIGMA0, k, rv), scales, gaussian_filter, xp)
+            del S
+            v = xp.ascontiguousarray(v[_within(F, rv)])
+        if fused:
+            if lrho is None:
+                lv, lrho = _ew("rho_first")(v, np.float32(target), np.float64(lr[0]))
+            else:
+                lv = xp.empty_like(v)
+                _ew("rho_next")(v, prev, np.float32(target), np.float32(lr[k - 1]),
+                                np.float32(float(lr[k] - lr[k - 1])), lv, lrho)
+            del v
+        else:
+            lv = xp.log(xp.maximum(v, 1e-8))
+            del v
+            hit = lv <= target
+            if lrho is None:
+                lrho = xp.where(hit, float(lr[0]), xp.nan)
+            else:
+                new = hit & xp.isnan(lrho)
+                f = xp.clip((prev - target) / xp.maximum(prev - lv, 1e-12), 0.0, 1.0)
+                lrho = xp.where(new, float(lr[k - 1]) + f * float(lr[k] - lr[k - 1]), lrho)
+        prev = lv
+        if lvs is not None:
+            lvs.append(lv)
+        if early_stop and not bool(xp.isnan(lrho).any()):
+            break
+    del grads, sup, pre, prev
+    lrho = xp.where(xp.isnan(lrho), float(lr[-1]), lrho)
+    lrho = gaussian_filter(lrho, RHO_SMOOTH, mode="nearest", truncate=t)
+    full = xp.full(shape, xp.nan, dtype=lrho.dtype)
+    full[F] = lrho
+    if lvs is not None:
+        variance["predicted_variance"] = _variance_at_rho(lvs, lr, full, focus, xp)
+        del lvs
+    return xp.exp(full)
+
+
 def _windowed_energy(E, wr, scales: AdaptiveScales, gaussian_filter, xp, fused):
     """``E`` averaged over each voxel's window: Gaussians of the rho grid, mixed by the weights *wr*
     (from :func:`_log_weights`); windows of a lattice step above 1 summed on the lattice, interpolated once."""
@@ -1204,7 +1292,7 @@ def scale_maps(
 
 def tile_scales(
     tile, scales: AdaptiveScales, gaussian_filter, xp, *, margin: int = 0, support=None, origin=None, crop=False,
-    variance=None, sigma: bool = True,
+    variance=None, sigma: bool = True, white=None,
 ):
     """The noise and the scale maps of a padded tile.
 
@@ -1218,13 +1306,15 @@ def tile_scales(
     power at :data:`SIGMA0`. The noise and ``K`` are measured over the whole tile.
     *variance*, a dict, receives the last rho search's ``predicted_variance`` over the block
     (:func:`rho_map`). *sigma* False (one pass only) skips the sigma step and returns None for sigma:
-    :func:`adaptive_tensor_block` reads sigma off the integrated tensor's sums instead.
+    :func:`adaptive_tensor_block` reads sigma off the integrated tensor's sums instead. *white*: the noise
+    layer's white noise drawn ahead (:func:`~adaptivest.local_noise.white_noise` at *origin* over
+    :func:`~adaptivest.local_noise.padded_shape`), e.g. by a reader thread; None draws it here.
     """
     from .local_noise import KMaps, LocalNoise, pool_reach
 
     tile = xp.asarray(tile, dtype=xp.float32)
     ln = LocalNoise(tile, scales.rho_max, scales.noise_window, gaussian_filter, xp, origin=origin,
-                    draw=scales.noise_draw)
+                    draw=scales.noise_draw, white=white)
     noisy = tile + ln.layer()
     share = ln.share()
     del ln
@@ -1250,11 +1340,16 @@ def tile_scales(
     sup = None if support is None else support[region]
     cache = {}
 
-    def kmap(s, k):
-        if (s, k) not in cache:
-            cache.clear()  # one (s, k) at a time: rho_map asks in order
-            cache[(s, k)] = km.at(s, k, region)
-        return cache[(s, k)]
+    def kmap(s, k, sub=None):
+        """K at scale s, grid rho k over the block (*sub*: slices of the block)."""
+        key = (s, k, None if sub is None else tuple((a.start, a.stop) for a in sub))
+        if key not in cache:
+            if (s, k) != next(iter(cache), (None, None, None))[:2]:
+                cache.clear()  # one (s, k) at a time: rho_map asks in order
+            reg = region if sub is None else tuple(
+                slice(r.start + a.start, r.start + a.stop) for r, a in zip(region, sub))
+            cache[key] = km.at(s, k, reg)
+        return cache[key]
 
     # The passes of scale_maps, with K measured for the second pass's sigmas before it, so the tile and
     # its noisy copy are released while it runs. The second pass's rho is read only at the core, so only
@@ -1263,9 +1358,14 @@ def tile_scales(
         # rho and sigma are read at the core only: rho's early stop looks within log rho's smoothing of it.
         km.prepare([SIGMA0])
         _free(xp)
+        focus = max(0, m - _radius(RHO_SMOOTH, t))
+        if not sigma and _RHO_CROPPED and focus > 0 and all(n > 2 * focus for n in block.shape):
+            # sigma comes from the blend, which reads rho at the core only: search where the core reads
+            rho = _rho_map_cropped(block, scales, gaussian_filter, xp, kmap=kmap, focus=focus, support=sup,
+                                   variance=variance)
+            return block, sup, m, None, rho, share
         rho = rho_map(
-            block, scales, gaussian_filter, xp, kmap=kmap, focus=max(0, m - _radius(RHO_SMOOTH, t)), support=sup,
-            variance=variance,
+            block, scales, gaussian_filter, xp, kmap=kmap, focus=focus, support=sup, variance=variance,
         )
         if not sigma:
             # The integrated tensor reads its own sigma off the windowed responses it sums (the same
@@ -1762,6 +1862,7 @@ def adaptive_tensor_block(
     origin=None,
     crop: bool = False,
     predicted_variance: bool = False,
+    white=None,
 ):
     """``S`` (6, *block.shape) at *tensor_dtype*: the tensor at each voxel's own (sigma, rho), blended.
 
@@ -1772,7 +1873,8 @@ def adaptive_tensor_block(
     each (sigma, rho) pair only where that part uses it. *support* (0/1, the
     block's shape) restricts every gradient and every average to the supported
     voxels: the tensor sees only their intensities. *origin* is the position
-    in the volume of the block's first voxel (see :func:`tile_scales`).
+    in the volume of the block's first voxel (see :func:`tile_scales`). *white*: the noise layer's white
+    noise drawn ahead (see :func:`tile_scales`).
     """
     xp = _xp_of(block) if xp is None else xp
     full = tuple(int(n) for n in block.shape)
@@ -1784,7 +1886,7 @@ def adaptive_tensor_block(
     pv = {} if maps is not None and predicted_variance else None
     block, support, m, sig, rho, share = tile_scales(
         block, scales, gaussian_filter, xp, margin=margin, support=support, origin=origin, crop=crop, variance=pv,
-        sigma=not fold,
+        sigma=not fold, white=white,
     )
     off = (full[0] - block.shape[0]) // 2
     shape = tuple(int(n) for n in block.shape)

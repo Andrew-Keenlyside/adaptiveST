@@ -137,3 +137,88 @@ def test_stream_maps_matches_the_whole_volume_function(tmp_path):
     assert rep2["mask_voxels"] == int(mask.sum())
     assert not np.asarray(g2["mask"][:])[mask == 0].any()
     assert np.isfinite(np.asarray(g2["sigma"][:])[np.asarray(g2["mask"][:])]).all()
+
+
+def test_white_noise_threads_draw_the_same_numbers():
+    from adaptivest.local_noise import white_noise
+
+    a = white_noise((-40, 7, 100), (70, 65, 33), workers=1)
+    b = white_noise((-40, 7, 100), (70, 65, 33), workers=8)
+    np.testing.assert_array_equal(a, b)
+
+
+def test_white_noise_given_ahead_is_the_layer_drawn_here():
+    """LocalNoise with the white noise passed in (as stream_maps's reader draws it) gives the same layer."""
+    from adaptivest.local_noise import LocalNoise, padded_shape, white_noise
+
+    tile = _tubes(37)
+    org = (3, -5, 11)
+    a = LocalNoise(tile, 4.0, 16.0, sgf, np, origin=org).layer()
+    w = white_noise(org, padded_shape(tile.shape, 16.0))
+    b = LocalNoise(tile, 4.0, 16.0, sgf, np, origin=org, white=w).layer()
+    np.testing.assert_array_equal(a, b)
+    with pytest.raises(ValueError):
+        LocalNoise(tile, 4.0, 16.0, sgf, np, origin=org, white=w[1:]).layer()
+
+
+def test_fused_noise_kernels_match_the_unfused_route():
+    """GPU: the band masking, per-cell power and the layer's interpolate-and-add kernels give the unfused
+    route's maps and layer, to float32 rounding."""
+    cp = pytest.importorskip("cupy")
+    try:
+        cp.cuda.runtime.getDeviceCount()
+    except Exception:  # noqa: BLE001
+        pytest.skip("no GPU")
+    import cupyx.scipy.ndimage as cndi
+
+    from adaptivest import local_noise as LN
+
+    tile = _tubes(50)
+    org = (0, 13, -7)
+    fused = LN.LocalNoise(cp.asarray(tile), 8.0, 16.0, cndi.gaussian_filter, cp, origin=org)
+    lf = fused.layer().get()
+    saved = (LN._band_field, LN._cell_power, LN.Upsampler.axpy)
+    try:
+        LN._band_field = lambda F, shell, b, pshape, buf: cp.fft.irfftn(F * (shell == b), s=pshape,
+                                                                         axes=(0, 1, 2)).astype(cp.float32)
+        LN._cell_power = lambda band, c, xp: LN._bsum(band * band, c) / float(c**3)
+
+        def axpy(self, a, fld, acc):
+            acc += fld * self(a)
+            return acc
+        LN.Upsampler.axpy = axpy
+        plain = LN.LocalNoise(cp.asarray(tile), 8.0, 16.0, cndi.gaussian_filter, cp, origin=org)
+        lp = plain.layer().get()
+    finally:
+        LN._band_field, LN._cell_power, LN.Upsampler.axpy = saved
+    for a, b in ((fused.Pn, plain.Pn), (fused.Pt, plain.Pt)):
+        np.testing.assert_allclose(a.get(), b.get(), rtol=1e-4, atol=1e-7 * float(b.max()))
+    np.testing.assert_allclose(lf, lp, rtol=0, atol=1e-5 * float(np.abs(lp).max()))
+
+
+@pytest.mark.parametrize("stride", [1, 4])
+def test_cropped_rho_search_is_the_whole_block_search_at_the_core(stride):
+    """One pass, sigma from the blend: the rho search computed only where the core's rho reads it gives the
+    whole-block search's rho, tensor and predicted variance at the core (to rounding)."""
+    sc = AdaptiveScales(rho_max=8.0, noise_window=16.0, passes=1, truncate=3.0, scale_window=1.0, stride=stride)
+    H = sc.halo()
+    n = 24
+    vol = _tubes(n + 2 * H, noise=3.0)  # rho over most of the grid (lattice steps used at stride 4)
+    sup = np.ones(vol.shape, np.float32)
+    sup[: H + 5] = 0  # a support edge through the core
+    out = []
+    for cropped in (False, True):
+        AD._RHO_CROPPED = cropped
+        try:
+            maps = {}
+            S = AD.adaptive_tensor_block(vol, sc, gaussian_filter=sgf, tensor_dtype=np.float32, xp=np, maps=maps,
+                                         margin=H, support=sup, origin=(-H, 3 - H, 5 - H), predicted_variance=True)
+        finally:
+            AD._RHO_CROPPED = True
+        core = (slice(H, H + n),) * 3
+        out.append((S[(slice(None), *core)], {k: v[core] for k, v in maps.items()}))
+    (S0, m0), (S1, m1) = out
+    assert m0["rho"].max() > 2 * m0["rho"].min()
+    for k in ("rho", "sigma", "noise", "predicted_variance"):
+        np.testing.assert_allclose(m1[k], m0[k], rtol=1e-5, err_msg=k)
+    np.testing.assert_allclose(S1, S0, rtol=1e-4, atol=1e-6 * float(np.abs(S0).max()))
