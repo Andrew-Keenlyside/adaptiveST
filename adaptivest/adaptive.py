@@ -1678,7 +1678,7 @@ def _pyramid_scale(block, support, s, ds, pairs, scales, gaussian_filter, xp, in
 
 
 def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, xp, inner, shape, support, origin=None,
-                      sigma_out=None):
+                      sigma_out=None, core_only=False):
     """``sigma_rule="integrate"``: ``sum_s s^2 S(s, rho(x)) / sum_s s^2 tr S(s, rho(x))`` over every grid
     sigma, each ``S`` blended between the neighbouring grid rho. A scale's share of the result is its share
     of the windowed Lindeberg response ``R(s) = s^2 tr S(s, rho)``, and its direction enters trace-
@@ -1810,6 +1810,8 @@ def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, 
         sig = xp.exp(xp.clip(lu, math.log(min(grid)), math.log(max(grid))))
         sigma_out["sigma"] = xp.where(ok, sig, xp.nan)
         del num, den, lu, sig
+    if core_only:
+        return acc.astype(tensor_dtype, copy=False)
     out = xp.zeros((6,) + shape, dtype=tensor_dtype)
     out[(slice(None), *inner)] = acc
     return out
@@ -1828,6 +1830,7 @@ def tensor_from_scales(
     support=None,
     origin=None,
     sigma_out=None,
+    core_only: bool = False,
 ):
     """``S`` ``(6, *block.shape)`` at *tensor_dtype* from given scale maps: the blend step alone.
 
@@ -1869,6 +1872,8 @@ def tensor_from_scales(
         Under ``sigma_rule="integrate"``: receives ``sigma`` over the block without *margin*, read
         off the integrated tensor's sums (:func:`sigma_integrated`'s numbers, to rounding). *sigma*
         may then be None.
+    core_only : bool
+        Return the tensor over the block without *margin* only, ``(6, *inner)``, without the zero margin.
 
     Returns
     -------
@@ -1895,7 +1900,8 @@ def tensor_from_scales(
     # Stored maps may be float16: weigh them at float32 at least.
     if scales.sigma_rule == "integrate":
         return _integrated_blend(
-            block, sigma, rho, scales, gaussian_filter, tensor_dtype, xp, inner, shape, support, origin, sigma_out
+            block, sigma, rho, scales, gaussian_filter, tensor_dtype, xp, inner, shape, support, origin, sigma_out,
+            core_only,
         )
     ws = _log_weights(_at_least_f32(xp.asarray(sigma), xp), scales.sigma_grid, xp)
     wr = _log_weights(_at_least_f32(xp.asarray(rho), xp), scales.rho_grid, xp)
@@ -1925,6 +1931,8 @@ def tensor_from_scales(
             acc += w[None] * S
             del S, tr, w
         del grads
+    if core_only:
+        return acc.astype(tensor_dtype, copy=False)
     out = xp.zeros((6,) + shape, dtype=tensor_dtype)
     out[(slice(None), *inner)] = acc
     return out
@@ -1944,6 +1952,7 @@ def adaptive_tensor_block(
     crop: bool = False,
     predicted_variance: bool = False,
     white=None,
+    core_only: bool = False,
 ):
     """``S`` (6, *block.shape) at *tensor_dtype*: the tensor at each voxel's own (sigma, rho), blended.
 
@@ -1955,7 +1964,8 @@ def adaptive_tensor_block(
     block's shape) restricts every gradient and every average to the supported
     voxels: the tensor sees only their intensities. *origin* is the position
     in the volume of the block's first voxel (see :func:`tile_scales`). *white*: the noise layer's white
-    noise drawn ahead (see :func:`tile_scales`).
+    noise drawn ahead (see :func:`tile_scales`). *core_only*: the tensor and the maps over the block
+    without *margin* only (``(6, *core)`` and ``core``), the part a caller keeps; the same values there.
     """
     xp = _xp_of(block) if xp is None else xp
     full = tuple(int(n) for n in block.shape)
@@ -1972,15 +1982,24 @@ def adaptive_tensor_block(
     off = (full[0] - block.shape[0]) // 2
     shape = tuple(int(n) for n in block.shape)
     placed = tuple(slice(off, off + n) for n in shape)
+    m = m if all(n > 2 * m for n in shape) else 0
+    inner = tuple(slice(m, n - m) for n in shape)
+    M = int(margin)
+    # the caller's core (the block without margin) in block and in inner coordinates
+    core_b = tuple(slice(M - off, n - (M - off)) for n in shape)
+    core_i = tuple(slice(a.start - i.start, a.stop - i.start) for a, i in zip(core_b, inner))
+    if core_only and not all(0 <= a.start <= a.stop <= n for a, n in zip(core_b, shape)):
+        raise ValueError("core_only needs the margin inside the tile")
     if maps is not None:
         extra = () if pv is None else (("predicted_variance", pv.pop("predicted_variance")),)
         for key, a in (("rho", rho), ("noise", share)) + (() if fold else (("sigma", sig),)) + extra:
+            if core_only:
+                maps[key] = xp.ascontiguousarray(a[core_b], dtype=xp.float32)
+                continue
             out = xp.full(full, xp.nan, dtype=xp.float32)
             out[placed] = a
             maps[key] = out
     del share
-    m = m if all(n > 2 * m for n in shape) else 0
-    inner = tuple(slice(m, n - m) for n in shape)
     bo = None if origin is None else tuple(int(o) + off for o in origin)
     so = {} if fold else None
     if whole is not None and m > 0:
@@ -1991,6 +2010,7 @@ def adaptive_tensor_block(
         S = tensor_from_scales(
             wb, None if fold else sig[inner], rho[inner], scales, gaussian_filter=gaussian_filter,
             tensor_dtype=tensor_dtype, xp=xp, margin=m + off, support=ws, origin=origin, sigma_out=so,
+            core_only=core_only,
         )
         del wb, ws, whole
     else:
@@ -2007,12 +2027,20 @@ def adaptive_tensor_block(
             support=support,
             origin=bo,
             sigma_out=so,
+            core_only=core_only,
         )
-        if shape != full:
+        if shape != full and not core_only:
             out = xp.zeros((6,) + full, dtype=tensor_dtype)
             out[(slice(None), *placed)] = S
             S = out
     del rho, sig
+    if core_only:
+        # S covers inner: keep the core (the same region unless the margin was too wide for the block)
+        if any(a.start != 0 or a.stop != i.stop - i.start for a, i in zip(core_i, inner)):
+            S = xp.ascontiguousarray(S[(slice(None), *core_i)])
+        if fold and maps is not None:
+            maps["sigma"] = xp.ascontiguousarray(so["sigma"][core_i], dtype=xp.float32)
+        return S
     if fold and maps is not None:
         out = xp.full(full, xp.nan, dtype=xp.float32)
         out[tuple(slice(off + i.start, off + i.stop) for i in inner)] = so["sigma"]

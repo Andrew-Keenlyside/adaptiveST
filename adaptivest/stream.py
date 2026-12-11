@@ -172,11 +172,10 @@ def stream_maps(
         p = xp.asarray(pad)
         s_ = None if sup is None else xp.asarray(sup)
         S = adaptive_tensor_block(p, scales, gaussian_filter=gf, tensor_dtype=xp.float32, xp=xp, maps=got,
-                                  margin=H, support=s_, origin=tuple(o - H for o in origin), white=white)
+                                  margin=H, support=s_, origin=tuple(o - H for o in origin), white=white,
+                                  core_only=True)
         del p, s_
-        core = tuple(slice(H, H + n) for n in size)
-        S = xp.ascontiguousarray(S[(slice(None), *core)])
-        maps = {k: got[k][core] for k in ("sigma", "rho", "noise")}
+        maps = {k: got[k] for k in ("sigma", "rho", "noise")}
         del got
         if gpu:
             E = eigen_gpu(S)

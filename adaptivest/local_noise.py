@@ -452,11 +452,12 @@ class LocalNoise:
         sw = W / 6.0 / c
         gw = lambda a: gaussian_filter(a, sw, mode="nearest", truncate=3.0)  # noqa: E731
         box = lambda a, n: ndi.uniform_filter(a, n, mode="nearest") if n > 1 else a  # noqa: E731
-        E = []
+        # one array for every band's power; each band's noise map is later written over its own power
+        E = xp.empty((nb,) + cells, dtype=xp.float32)
         buf = None if xp is np else xp.empty_like(F)
         for b in range(nb):
             band = _band_field(F, shell, b, pshape, buf)
-            E.append(_cell_power(band, c, xp))
+            E[b] = _cell_power(band, c, xp)
             del band
         del F, buf
         # each sub-window's noise level: its power above the axes' Nyquist frequency, relative to the window's
@@ -465,25 +466,24 @@ class LocalNoise:
         refsub = xp.maximum(refsub, 1e-12 * float(xp.maximum(refsub.max(), 1e-30)))
         refwin = box(ref, q * n_side)
         del ref
-        # each band's maps written into one array as it is made, its band powers released as they are read
-        # (with keep_totals False the total powers are kept only as the sum share() needs)
-        Pn = xp.empty((nb,) + cells, dtype=xp.float32)
+        # each band's noise map written over its band power once that is read (with keep_totals False the
+        # total powers are kept only as the sum share() needs)
+        Pn = E
         Pt = xp.empty((nb,) + cells, dtype=xp.float32) if keep_totals else None
         wt = self._share_weights()
         self._ptw = None if keep_totals else xp.zeros(cells, dtype=xp.float32)
         for b in range(nb):
-            e, E[b] = E[b], None
+            e = E[b]
             mn = _tile_min(box(e, q) / refsub, q, n_side, xp) * refwin
             mn = mn / _expected_min(n_side**3, L**3 * self.frac[b] / 2.0)
             tot = gw(e)
-            del e
             floor = 1e-12 * float(xp.maximum(tot.max(), 1e-30)) if xp is np else 1e-12 * xp.maximum(tot.max(), 1e-30)
             Pn[b] = xp.minimum(xp.exp(gw(xp.log(xp.maximum(mn, floor)))), tot)
             if keep_totals:
                 Pt[b] = tot
             else:
                 self._ptw += np.float32(wt[b]) * tot
-            del mn, tot
+            del e, mn, tot
         del E
         self.Pn, self.Pt, self.cells, self.shell, self.nb = Pn, Pt, cells, shell, nb
         self.up = Upsampler(pshape, cells, c, xp)

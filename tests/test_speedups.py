@@ -299,3 +299,23 @@ def test_k_maps_on_the_part_their_cells_read_are_the_whole_tile_maps(window):
         m2 = m & (Sf * K0v < AD.V_RANDOM / 2)
         ref = (pool(LN._bsum(th2 * m2, cc)) / np.maximum(pool(LN._bsum(Sf * m2, cc)), 1e-30)).astype(np.float32)
         np.testing.assert_array_equal(got[i], ref, err_msg=f"rho {r}")
+
+
+@pytest.mark.parametrize("opts", [{"scale_window": 1.0}, {"scale_window": 1.0, "blend_stride": 2, "gradient_stride": 2},
+                                  {"sigma_rule": "select"}])
+def test_core_only_is_the_core_of_the_full_return(opts):
+    sc = AdaptiveScales(rho_max=4.0, noise_window=16.0, passes=1, truncate=3.0, **opts)
+    H = sc.halo()
+    n = 12
+    vol = _tubes(n + 2 * H, noise=1.0)
+    sup = (_tubes(n + 2 * H, noise=1.0, seed=4) > -0.3).astype(np.float32)
+    kw = dict(gaussian_filter=sgf, tensor_dtype=np.float32, xp=np, margin=H, support=sup, origin=(-H, 7, 2),
+              predicted_variance=True)
+    m_full, m_core = {}, {}
+    S = AD.adaptive_tensor_block(vol, sc, maps=m_full, **kw)
+    Sc = AD.adaptive_tensor_block(vol, sc, maps=m_core, core_only=True, **kw)
+    core = (slice(H, H + n),) * 3
+    np.testing.assert_array_equal(Sc, S[(slice(None), *core)])
+    assert sorted(m_full) == sorted(m_core)
+    for k in m_full:
+        np.testing.assert_array_equal(m_core[k], m_full[k][core], err_msg=k)

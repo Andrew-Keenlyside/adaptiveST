@@ -223,11 +223,10 @@ def main(argv=None):
                 S = AD.adaptive_tensor_block(cp.asarray(pad), sc, gaussian_filter=cndi.gaussian_filter,
                                              tensor_dtype=cp.float32, xp=cp, maps=got, margin=H,
                                              support=None if sup is None else cp.asarray(sup),
-                                             origin=tuple(o - H for o in origin), white=white)
+                                             origin=tuple(o - H for o in origin), white=white, core_only=True)
                 cp.cuda.Device().synchronize()
                 t1 = time.time()
-                core = tuple(slice(H, H + n) for n in size)
-                E = ast.eigen_gpu(cp.ascontiguousarray(S[(slice(None), *core)]))
+                E = ast.eigen_gpu(S)
                 cp.cuda.Device().synchronize()
                 t2 = time.time()
             stop.set()
@@ -243,7 +242,7 @@ def main(argv=None):
                        core_voxels=int(np.prod(size)), ns_per_core_voxel=round((t2 - t0) / float(np.prod(size)) * 1e9, 1),
                        stages_s={k: round(v, 2) for k, v in stages.items()},
                        when_gmt=time.strftime("%H:%M:%S", time.gmtime()))
-            maps = {k: got[k][core].get() for k in ("sigma", "rho", "noise")}
+            maps = {k: got[k].get() for k in ("sigma", "rho", "noise")}
             d = cp.moveaxis(E["direction"], 0, -1).get()
             del S, E, got
             pool.free_all_blocks()
