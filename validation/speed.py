@@ -17,6 +17,9 @@ faces) with the settings of FibreGraph's maps stage (precision 15 deg, truncate 
     blend2/4   exact + integrated tensor windows on lattices (blend_stride 2 / 4)
     grad2/4    exact + large derivative scales on lattices (gradient_stride 2 / 4)
     devnoise   exact + noise layer drawn on the GPU (a different draw)
+    bands25/12 exact + 25 / 12 noise bands instead of 50
+    fast25/12  fast + 25 / 12 noise bands
+    seed1      exact with another seed for the noise draw: the spread of a different draw (the yardstick)
     fast       exact + stride4 + blend2 + grad4 (host noise draw)
     fastdev    fast + devnoise
 
@@ -46,7 +49,14 @@ VARIANTS = {
     "devnoise": {"noise_draw": "device"},
     "fast": {"stride": 4, "blend_stride": 2, "gradient_stride": 4},
     "fastdev": {"stride": 4, "blend_stride": 2, "gradient_stride": 4, "noise_draw": "device"},
+    "bands25": {"noise_bands": 25}, "bands12": {"noise_bands": 12},
+    "fast25": {"stride": 4, "blend_stride": 2, "gradient_stride": 4, "noise_bands": 25},
+    "fast12": {"stride": 4, "blend_stride": 2, "gradient_stride": 4, "noise_bands": 12},
+    "seed1": {},
 }
+#: Variants that change the noise draw's seed (the exact route otherwise): the spread a different draw of
+#: the same noise gives, the yardstick for the approximations.
+SEEDS = {"seed1": 1}
 
 
 class Pmon:
@@ -59,13 +69,19 @@ class Pmon:
         self.p = subprocess.Popen(["nvidia-smi", "pmon", "-i", str(self.index), "-s", "u", "-d", "1"],
                                   stdout=subprocess.PIPE, text=True)
 
+        self.other = 0.0
+
         def read():
             for line in self.p.stdout:
                 f = line.split()
-                if len(f) < 4 or f[0].startswith("#") or f[1] != str(self.pid):
+                if len(f) < 4 or f[0].startswith("#"):
                     continue
-                self.sm += (float(f[3]) if f[3] != "-" else 0.0) / 100.0
-                self.n += 1
+                v = (float(f[3]) if f[3] != "-" else 0.0) / 100.0
+                if f[1] == str(self.pid):
+                    self.sm += v
+                    self.n += 1
+                else:
+                    self.other += v
         self.t = threading.Thread(target=read, daemon=True)
         self.t.start()
         return self
@@ -98,8 +114,12 @@ def unfused(LN, cp, on):
     LN.white_noise = lambda origin, shape, workers=1: _SAVED["white"](origin, shape, workers=1)
 
 
+STATE = {"stage": "other", "peaks": {}}
+
+
 def profile_hooks(AD, LN, xp, acc):
-    """Wraps the stages so each records its synchronised wall time into *acc*; returns an undo."""
+    """Wraps the stages so each records its synchronised wall time into *acc* (and names the stage running,
+    for the memory watcher); returns an undo."""
     names = [(LN.LocalNoise, "__init__", "noise spectrum"), (LN.LocalNoise, "layer", "noise layer"),
              (LN.KMaps, "prepare", "K"), (AD, "rho_map", "rho search"), (AD, "_sigma_step", "sigma step"),
              (AD, "_rho_map_cropped", "rho search"), (AD, "_integrated_blend", "blend (tensor and sigma)")]
@@ -110,10 +130,14 @@ def profile_hooks(AD, LN, xp, acc):
 
         def wrap(*a, _fn=fn, _label=label, **k):
             xp.cuda.Device().synchronize()
+            prev, STATE["stage"] = STATE["stage"], _label
             t0 = time.time()
+            xp.cuda.nvtx.RangePush(_label)
             r = _fn(*a, **k)
             xp.cuda.Device().synchronize()
+            xp.cuda.nvtx.RangePop()
             acc[_label] = acc.get(_label, 0.0) + time.time() - t0
+            STATE["stage"] = prev
             return r
         setattr(owner, attr, wrap)
     # tile_scales imports rho_map/_sigma_step from the module at call time: the module attributes are enough
@@ -134,9 +158,18 @@ def main(argv=None):
     ap.add_argument("--gpu-index", type=int, default=1, help="nvidia-smi index of the GPU (for pmon)")
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--out", default="speed.json")
+    ap.add_argument("--leave-gb", type=float, default=6.0,
+                    help="GPU memory left free for other jobs: the pool is capped at the free memory less this")
     a = ap.parse_args(argv)
 
     import cupy as cp
+
+    free = cp.cuda.runtime.memGetInfo()[0]
+    cap = int(free - a.leave_gb * 1e9)
+    if cap < 2e9:
+        raise SystemExit(f"only {free / 1e9:.1f} GB free on the GPU")
+    cp.get_default_memory_pool().set_limit(size=cap)
+    print(f"pool capped at {cap / 1e9:.1f} GB ({free / 1e9:.1f} GB free)", flush=True)
     import cupyx.scipy.ndimage as cndi
     import zarr
 
@@ -156,7 +189,8 @@ def main(argv=None):
             sc = ast.AdaptiveScales(**{**BASE, **VARIANTS[name]})
             H = sc.halo()
             old = name == "published"
-            AD._SIGMA_FROM_BLEND = AD._RHO_CROPPED = not old
+            AD._SIGMA_FROM_BLEND = AD._RHO_CROPPED = AD._LOG_WEIGHTS_FUSED = not old
+            LN.SEED = SEEDS.get(name, 0)
             unfused(LN, cp, old)
             pad = AD._read_padded(img, origin, size, H)
             sup = None if msk is None else (AD._read_padded(msk, origin, size, H) != 0).astype(np.float32)
@@ -172,10 +206,15 @@ def main(argv=None):
             peak = [0]
             stop = threading.Event()
 
+            STATE["peaks"] = {}
+
             def watch():
                 while not stop.is_set():
-                    peak[0] = max(peak[0], pool.total_bytes())
-                    time.sleep(0.02)
+                    b = pool.used_bytes()
+                    peak[0] = max(peak[0], b)
+                    st = STATE["stage"]
+                    STATE["peaks"][st] = max(STATE["peaks"].get(st, 0), b)
+                    time.sleep(0.01)
             wt = threading.Thread(target=watch, daemon=True)
             wt.start()
             with Pmon(a.gpu_index) as pm:
@@ -193,12 +232,18 @@ def main(argv=None):
                 t2 = time.time()
             stop.set()
             undo()
+            reserved = pool.total_bytes()  # the pool's high-water mark since its last release: an upper bound
             res = dict(halo=H, padded=list(pad.shape), host_draw_s=round(th, 2), wall_tensor_s=round(t1 - t0, 2),
                        wall_eigen_s=round(t2 - t1, 3),
-                       gpu_busy_s=round(pm.sm, 1), pmon_samples=pm.n, pool_peak_GB=round(peak[0] / 1e9, 1),
+                       gpu_busy_s=round(pm.sm, 1), other_jobs_busy_s=round(pm.other, 1), pmon_samples=pm.n, peak_GB=round(peak[0] / 1e9, 2),
+                       peak_bytes_per_padded_voxel=round(peak[0] / float(np.prod(pad.shape)), 1),
+                       stage_peak_GB={k: round(v / 1e9, 2) for k, v in STATE["peaks"].items()},
+                       reserved_GB=round(reserved / 1e9, 2),
+                       reserved_bytes_per_padded_voxel=round(reserved / float(np.prod(pad.shape)), 1),
+                       core_voxels=int(np.prod(size)), ns_per_core_voxel=round((t2 - t0) / float(np.prod(size)) * 1e9, 1),
                        stages_s={k: round(v, 2) for k, v in stages.items()},
                        when_gmt=time.strftime("%H:%M:%S", time.gmtime()))
-            maps = {k: got[k][core].get() for k in ("sigma", "rho")}
+            maps = {k: got[k][core].get() for k in ("sigma", "rho", "noise")}
             d = cp.moveaxis(E["direction"], 0, -1).get()
             del S, E, got
             pool.free_all_blocks()
@@ -207,7 +252,7 @@ def main(argv=None):
             elif ref is not None:
                 m = tissue & np.isfinite(d).all(-1) & np.isfinite(ref["d"]).all(-1)
                 acc = {}
-                for k in ("sigma", "rho"):
+                for k in ("sigma", "rho", "noise"):
                     r = np.abs(maps[k][m] / ref["maps"][k][m] - 1)
                     acc[k] = dict(rel_median=float(np.median(r)), rel_p99=float(np.percentile(r, 99)))
                 ang = np.degrees(np.arccos(np.clip(np.abs((d[m] * ref["d"][m]).sum(-1)), 0, 1)))
@@ -218,7 +263,8 @@ def main(argv=None):
             out["variants"][key] = res
             print(key, json.dumps(res), flush=True)
             json.dump(out, open(a.out, "w"), indent=1)
-    AD._SIGMA_FROM_BLEND = AD._RHO_CROPPED = True
+    AD._SIGMA_FROM_BLEND = AD._RHO_CROPPED = AD._LOG_WEIGHTS_FUSED = True
+    LN.SEED = 0
     unfused(LN, cp, False)
     return out
 

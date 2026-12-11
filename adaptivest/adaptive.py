@@ -92,6 +92,8 @@ _SIGMA_FROM_BLEND = True
 #: With sigma from the blend, the rho search computed only where the core's rho reads it (True; the same rho
 #: at the core to rounding) or over the whole block (False, as before; kept for benchmarks).
 _RHO_CROPPED = True
+#: The rho/sigma grid weights in one GPU kernel (True) or as array expressions (False, as before).
+_LOG_WEIGHTS_FUSED = True
 
 # Tensor component order: [zz, yy, xx, zy, zx, yx].
 _PRODUCTS = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
@@ -204,8 +206,14 @@ class AdaptiveScales:
     #: for the windows. Only where every window of the scale is at least d voxels. 1 (the default)
     #: computes every scale at full resolution, unchanged.
     gradient_stride: int = 1
+    #: Frequency bands the noise is measured and drawn in: 0 (the default) gives ``ceil(2 pi rho_max) / 2``
+    #: (50 at rho_max 16); fewer, wider bands of equal coefficient count describe the noise spectrum more
+    #: coarsely and need proportionally fewer transforms of the tile (two per band).
+    noise_bands: int = 0
 
     def __post_init__(self):
+        if int(self.noise_bands) < 0 or int(self.noise_bands) == 1:
+            raise ValueError(f"noise_bands must be 0 (the default count) or at least 2, got {self.noise_bands!r}")
         if self.passes not in (1, 2):
             raise ValueError(f"passes must be 1 or 2, got {self.passes!r}")
         if self.stride not in (1, 2, 4):
@@ -269,6 +277,8 @@ class AdaptiveScales:
             del d["blend_stride"]  # the default leaves the settings (and their hashes) as they were
         if d["gradient_stride"] == 1:
             del d["gradient_stride"]  # the default leaves the settings (and their hashes) as they were
+        if d["noise_bands"] == 0:
+            del d["noise_bands"]  # the default leaves the settings (and their hashes) as they were
         return d
 
     @classmethod
@@ -303,6 +313,7 @@ class AdaptiveScales:
             noise_draw=str(d.get("noise_draw", "host")),
             blend_stride=int(d.get("blend_stride", 1)),
             gradient_stride=int(d.get("gradient_stride", 1)),
+            noise_bands=int(d.get("noise_bands", 0)),
         )
 
 
@@ -451,11 +462,54 @@ def perturbation_factor(l1, l2, l3, xp):
     return xp.where(flat, xp.inf, s)
 
 
+_LOGW = {}
+
+_LOGW_SRC = """
+    T lx = log(x);
+    T a = lg[0], b = lg[m];
+    lx = lx < a ? a : (lx > b ? b : lx);
+    long long N = _ind.size();
+    for (int k = 0; k <= m; ++k) W[k * N + i] = (T)0;
+    for (int k = 0; k < m; ++k) {
+        T lo = lg[k], hi = lg[k + 1];
+        bool inside = (lx >= lo) && ((lx < hi) || ((k == m - 1) && (lx <= hi)));
+        if (inside) {
+            T t = (lx - lo) / dl[k];
+            T u = (T)1 - t;
+            W[k * N + i] = u;
+            W[(k + 1) * N + i] = t;
+            if (u != (T)0 && !used[k]) used[k] = 1;
+            if (t != (T)0 && !used[k + 1]) used[k + 1] = 1;
+            break;
+        }
+    }
+"""
+
+
+def _log_weights_gpu(x, lg, xp):
+    """:func:`_log_weights` on the GPU in one pass (one kernel writes every grid point's weights and marks
+    the grid points with any weight): the same numbers."""
+    if "k" not in _LOGW:
+        _LOGW["k"] = xp.ElementwiseKernel("T x, raw T lg, raw T dl, int32 m", "raw T W, raw int32 used", _LOGW_SRC,
+                                         "adaptivest_log_weights", options=("--fmad=false",))
+    m = len(lg) - 1
+    dt = x.dtype
+    W = xp.empty((m + 1,) + x.shape, dtype=dt)
+    lgd = xp.asarray(np.asarray(lg, dtype=dt))
+    dld = xp.asarray(np.asarray([float(lg[k + 1]) - float(lg[k]) for k in range(m)], dtype=dt))
+    used = xp.zeros(m + 1, dtype=xp.int32)
+    _LOGW["k"](xp.ascontiguousarray(x), lgd, dld, np.int32(m), W, used)
+    used = used.get()
+    return {k: W[k] for k in range(m + 1) if used[k]}
+
+
 def _log_weights(x, grid, xp):
     """{index: weight array} for linear interpolation of ``log x`` on ``log grid`` (clamped)."""
     lg = np.log(np.asarray(grid, float))
     if len(lg) == 1:
         return {0: xp.ones(x.shape, dtype=xp.float64)}
+    if xp is not np and _LOG_WEIGHTS_FUSED and x.dtype in (np.float32, np.float64) and x.size > 0:
+        return _log_weights_gpu(x, lg, xp)
     lx = xp.clip(xp.log(x), float(lg[0]), float(lg[-1]))
     out = {}
     for k in range(len(lg) - 1):
@@ -1348,7 +1402,7 @@ def tile_scales(
 
     tile = xp.asarray(tile, dtype=xp.float32)
     ln = LocalNoise(tile, scales.rho_max, scales.noise_window, gaussian_filter, xp, origin=origin,
-                    draw=scales.noise_draw, white=white)
+                    draw=scales.noise_draw, white=white, keep_totals=False, bands=scales.noise_bands)
     noisy = tile + ln.layer()
     share = ln.share()
     del ln

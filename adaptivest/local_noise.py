@@ -98,10 +98,11 @@ def pool_reach(noise_window: float) -> int:
     return _radius(float(noise_window) / 6.0, 3.0) + cell(noise_window)
 
 
-def band_edges(rho_max: float, noise_window: float) -> np.ndarray:
-    """``B/2 + 1`` edges (cycles/voxel) of the bands of equal coefficient count, independent of any tile."""
+def band_edges(rho_max: float, noise_window: float, bands: int = 0) -> np.ndarray:
+    """``B/2 + 1`` edges (cycles/voxel) of the bands of equal coefficient count, independent of any tile
+    (*bands* above 0: that many bands instead of B/2)."""
     B = int(math.ceil(2.0 * math.pi * float(rho_max)))
-    nb = max(2, B // 2)
+    nb = max(2, B // 2) if not bands else max(2, int(bands))
     f = np.fft.fftfreq(B)
     kk = np.sqrt(f[:, None, None] ** 2 + f[None, :, None] ** 2 + f[None, None, :] ** 2).ravel()
     kres = 3.0 / (2.0 * math.pi * (float(noise_window) / 6.0))
@@ -401,10 +402,13 @@ class LocalNoise:
     The tile is padded (reflected) to whole cells; every map covers the padded tile.
     *origin*, the position in the volume of the tile's first voxel, makes the
     noise layer's draw follow the volume (:func:`white_noise`); None draws one
-    array per tile.
+    array per tile. *white*: that draw made ahead. *keep_totals* False keeps the bands' total powers
+    (``Pt``) only as the weighted sum :meth:`share` needs (a third of the maps' memory). *bands*: see
+    :func:`band_edges`.
     """
 
-    def __init__(self, tile, rho_max, noise_window, gaussian_filter, xp, origin=None, draw="host", white=None):
+    def __init__(self, tile, rho_max, noise_window, gaussian_filter, xp, origin=None, draw="host", white=None,
+                 keep_totals=True, bands=0):
         ndi = _ndi(xp)
         self.white = white
         self.origin = None if origin is None else tuple(int(o) for o in origin)
@@ -419,7 +423,7 @@ class LocalNoise:
         if pshape != self.shape:
             img = xp.pad(img, [(0, p - n) for p, n in zip(pshape, self.shape)], mode="reflect")
         self.pshape, N = pshape, float(np.prod(pshape))
-        edges = band_edges(rho_max, W)
+        edges = band_edges(rho_max, W, bands)
         nb = len(edges) - 1
         self.kmid = 0.5 * (edges[:-1] + edges[1:])
         tp = _taper(pshape[0], L, xp)[:, None, None] * _taper(pshape[1], L, xp)[None, :, None]
@@ -461,19 +465,33 @@ class LocalNoise:
         refsub = xp.maximum(refsub, 1e-12 * float(xp.maximum(refsub.max(), 1e-30)))
         refwin = box(ref, q * n_side)
         del ref
-        Pn, Pt = [], []
+        # each band's maps written into one array as it is made, its band powers released as they are read
+        # (with keep_totals False the total powers are kept only as the sum share() needs)
+        Pn = xp.empty((nb,) + cells, dtype=xp.float32)
+        Pt = xp.empty((nb,) + cells, dtype=xp.float32) if keep_totals else None
+        wt = self._share_weights()
+        self._ptw = None if keep_totals else xp.zeros(cells, dtype=xp.float32)
         for b in range(nb):
-            e = E[b]
+            e, E[b] = E[b], None
             mn = _tile_min(box(e, q) / refsub, q, n_side, xp) * refwin
             mn = mn / _expected_min(n_side**3, L**3 * self.frac[b] / 2.0)
             tot = gw(e)
-            floor = 1e-12 * float(xp.maximum(tot.max(), 1e-30))
-            Pn.append(xp.minimum(xp.exp(gw(xp.log(xp.maximum(mn, floor)))), tot))
-            Pt.append(tot)
-            del e, mn
+            del e
+            floor = 1e-12 * float(xp.maximum(tot.max(), 1e-30)) if xp is np else 1e-12 * xp.maximum(tot.max(), 1e-30)
+            Pn[b] = xp.minimum(xp.exp(gw(xp.log(xp.maximum(mn, floor)))), tot)
+            if keep_totals:
+                Pt[b] = tot
+            else:
+                self._ptw += np.float32(wt[b]) * tot
+            del mn, tot
         del E
-        self.Pn, self.Pt, self.cells, self.shell, self.nb = xp.stack(Pn), xp.stack(Pt), cells, shell, nb
+        self.Pn, self.Pt, self.cells, self.shell, self.nb = Pn, Pt, cells, shell, nb
         self.up = Upsampler(pshape, cells, c, xp)
+
+    def _share_weights(self):
+        """Per band, the weight of its power in the gradient power at :data:`SIGMA0` (:meth:`share`)."""
+        k = self.kmid
+        return ((2 * np.pi * k) ** 2 * np.exp(-((2 * np.pi * k * SIGMA0) ** 2))).astype(np.float32)
 
     def layer(self):
         """One draw of the tile's local noise (the tile's shape)."""
@@ -503,10 +521,9 @@ class LocalNoise:
     def share(self):
         """The noise's share of the gradient power at :data:`SIGMA0`, at each voxel of the tile."""
         xp = self.xp
-        k = self.kmid
-        w = xp.asarray(((2 * np.pi * k) ** 2 * np.exp(-((2 * np.pi * k * SIGMA0) ** 2))).astype(np.float32))
-        w = w[:, None, None, None]
-        s = (w * self.Pn).sum(0) / xp.maximum((w * self.Pt).sum(0), 1e-30)
+        w = xp.asarray(self._share_weights())[:, None, None, None]
+        tw = (w * self.Pt).sum(0) if self.Pt is not None else self._ptw
+        s = (w * self.Pn).sum(0) / xp.maximum(tw, 1e-30)
         return self.up(s)[tuple(slice(0, n) for n in self.shape)]
 
 
