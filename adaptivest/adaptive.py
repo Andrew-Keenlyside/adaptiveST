@@ -210,10 +210,30 @@ class AdaptiveScales:
     #: (50 at rho_max 16); fewer, wider bands of equal coefficient count describe the noise spectrum more
     #: coarsely and need proportionally fewer transforms of the tile (two per band).
     noise_bands: int = 0
+    #: Transforms the noise layer (the noise draw ``K`` is measured with) is made with. 0 (the default): one
+    #: per band, each band's draw weighted by its own noise map. n of 2 or more (fewer than the bands): at
+    #: each cell the bands' weights are fitted by n piecewise-linear functions of the band index (least
+    #: squares), and the layer is the sum of n draws, each with its function's spectrum, weighted by the
+    #: fitted coefficients: n transforms instead of one per band. The noise maps are unchanged.
+    noise_layer_terms: int = 0
+    #: Each window of a lattice smoothed from the window before it (a Gaussian of
+    #: ``sqrt(r_k^2 - r_(k-1)^2)``) instead of from the products, in ``K``, the rho search and the
+    #: integrated tensor: shorter kernels, and truncated Gaussians do not combine exactly, so the values move
+    #: slightly. False (the default): every window from the products.
+    window_cascade: bool = False
+    #: Largest lattice step (voxels) ``K``'s windows are evaluated on. 0 (the default): at most the noise
+    #: cell (2 voxels at a 32-voxel noise window, 4 from 64 voxels up). 1, 2 or 4: at most that, whatever the
+    #: cell; a step above the cell counts each node's angle for every cell it covers, its products
+    #: pre-smoothed from the half step's.
+    k_stride: int = 0
 
     def __post_init__(self):
         if int(self.noise_bands) < 0 or int(self.noise_bands) == 1:
             raise ValueError(f"noise_bands must be 0 (the default count) or at least 2, got {self.noise_bands!r}")
+        if int(self.noise_layer_terms) < 0 or int(self.noise_layer_terms) == 1:
+            raise ValueError(f"noise_layer_terms must be 0 (every band) or at least 2, got {self.noise_layer_terms!r}")
+        if self.k_stride not in (0, 1, 2, 4):
+            raise ValueError(f"k_stride must be 0 (up to the noise cell), 1, 2 or 4, got {self.k_stride!r}")
         if self.passes not in (1, 2):
             raise ValueError(f"passes must be 1 or 2, got {self.passes!r}")
         if self.stride not in (1, 2, 4):
@@ -279,6 +299,9 @@ class AdaptiveScales:
             del d["gradient_stride"]  # the default leaves the settings (and their hashes) as they were
         if d["noise_bands"] == 0:
             del d["noise_bands"]  # the default leaves the settings (and their hashes) as they were
+        for key, default in (("noise_layer_terms", 0), ("window_cascade", False), ("k_stride", 0)):
+            if d[key] == default:
+                del d[key]  # the default leaves the settings (and their hashes) as they were
         return d
 
     @classmethod
@@ -314,6 +337,9 @@ class AdaptiveScales:
             blend_stride=int(d.get("blend_stride", 1)),
             gradient_stride=int(d.get("gradient_stride", 1)),
             noise_bands=int(d.get("noise_bands", 0)),
+            noise_layer_terms=int(d.get("noise_layer_terms", 0)),
+            window_cascade=bool(d.get("window_cascade", False)),
+            k_stride=int(d.get("k_stride", 0)),
         )
 
 
@@ -1022,6 +1048,29 @@ def _lattice_tensor_at(pre, r, d, truncate, gaussian_filter, xp):
     return S
 
 
+class _Windows:
+    """(6, ...) tensors at rising windows on lattices, from pre-smoothed products (:func:`_lattice_smooth`);
+    with *cascade* each from the last window made under the same key (a lattice, or a source and lattice), by
+    a Gaussian of ``sqrt(r^2 - r_last^2) / d`` lattice steps (:attr:`AdaptiveScales.window_cascade`)."""
+
+    def __init__(self, cascade, truncate, gaussian_filter, xp):
+        self.on, self.t, self.gf, self.xp, self.last = bool(cascade), truncate, gaussian_filter, xp, {}
+
+    def at(self, key, pre, r, d):
+        xp, prev = self.xp, (self.last.get(key) if self.on else None)
+        if prev is not None and prev[0] < r:
+            r0, S0 = prev
+            S = xp.empty_like(S0)
+            sl = math.sqrt(r * r - r0 * r0) / d
+            for i in range(S0.shape[0]):
+                self.gf(S0[i], sl, mode="nearest", truncate=self.t, output=S[i])
+        else:
+            S = xp.stack([_lattice_smooth(a, r, d, self.t, self.gf) for a in pre])
+        if self.on:
+            self.last[key] = (r, S)
+        return S
+
+
 def _inset(a, m):
     """*a* without *m* voxels at every face (the whole of it when *m* is 0 or too large)."""
     m = int(m)
@@ -1094,6 +1143,7 @@ def rho_map(
     lrho, prev = None, None
     lvs = [] if variance is not None else None  # ln V at each grid rho searched, inside the focus inset
     pre = {}  # (source, step) -> that source's products on the lattice, shared by every window on it
+    win = _Windows(scales.window_cascade, t, gaussian_filter, xp)
     fused = _fused(xp)
     for k in range(len(lr)):
         d = _step(scales.rho_grid[k], scales.stride)
@@ -1106,7 +1156,7 @@ def rho_map(
                     del g
                 kk = kmap(s, k)
                 kk = kk[::d, ::d, ::d] if getattr(kk, "ndim", 0) > 0 else kk
-                S = _lattice_tensor_at(pre[(i, d)], scales.rho_grid[k], d, t, gaussian_filter, xp)
+                S = win.at((i, d), pre[(i, d)], scales.rho_grid[k], d)
                 vk = _variance_from(S, kk, scales, gaussian_filter, xp, V_SMOOTH / d)
                 del S
                 vk = vk if w is None else w[::d, ::d, ::d] * vk
@@ -1157,7 +1207,7 @@ def rho_map(
             lvs.append(xp.ascontiguousarray(_inset(lv, focus)))
         if early_stop and not bool(xp.isnan(_inset(lrho, focus)).any()):
             break
-    del sources, prev, pre
+    del sources, prev, pre, win
     lrho = xp.where(xp.isnan(lrho), float(lr[-1]), lrho)
     lrho = gaussian_filter(lrho, RHO_SMOOTH, mode="nearest", truncate=t)
     if lvs is not None:
@@ -1197,6 +1247,7 @@ def _rho_map_cropped(block, scales: AdaptiveScales, gaussian_filter, xp, *, kmap
     lrho, prev = None, None
     lvs = [] if variance is not None else None
     pre = {}
+    win = _Windows(scales.window_cascade, t, gaussian_filter, xp)
     fused = _fused(xp)
     for k in range(len(lr)):
         d, r = steps[k], scales.rho_grid[k]
@@ -1205,7 +1256,7 @@ def _rho_map_cropped(block, scales: AdaptiveScales, gaussian_filter, xp, *, kmap
                 pre[d] = _lattice_products(grads, d, t, gaussian_filter, xp, sup)
             kk = kmap(SIGMA0, k, g)
             kk = kk[::d, ::d, ::d] if getattr(kk, "ndim", 0) > 0 else kk
-            S = _lattice_tensor_at(pre[d], r, d, t, gaussian_filter, xp)
+            S = win.at(d, pre[d], r, d)
             v = _variance_from(S, kk, scales, gaussian_filter, xp, V_SMOOTH / d)
             del S, kk
             v = xp.ascontiguousarray(_lattice_up(v, gshape, d, xp)[_within(F, g)])
@@ -1240,7 +1291,7 @@ def _rho_map_cropped(block, scales: AdaptiveScales, gaussian_filter, xp, *, kmap
             lvs.append(lv)
         if early_stop and not bool(xp.isnan(lrho).any()):
             break
-    del grads, sup, pre, prev
+    del grads, sup, pre, prev, win
     lrho = xp.where(xp.isnan(lrho), float(lr[-1]), lrho)
     lrho = gaussian_filter(lrho, RHO_SMOOTH, mode="nearest", truncate=t)
     full = xp.full(shape, xp.nan, dtype=lrho.dtype)
@@ -1533,7 +1584,8 @@ def tile_scales(
     tile = xp.asarray(tile, dtype=xp.float32)
     # the noise one band at a time (no band's map kept); its share map is made once K is measured
     ln = LocalNoise(tile, scales.rho_max, scales.noise_window, gaussian_filter, xp, origin=origin,
-                    draw=scales.noise_draw, white=white, keep_totals=False, bands=scales.noise_bands, stream=True)
+                    draw=scales.noise_draw, white=white, keep_totals=False, bands=scales.noise_bands, stream=True,
+                    terms=scales.noise_layer_terms)
     noisy = tile + ln.layer()
     P = min(int(margin), pool_reach(scales.noise_window))
     if any(n <= 2 * P for n in tile.shape):
@@ -1804,10 +1856,12 @@ def _pyramid_scale(block, support, s, ds, pairs, scales, gaussian_filter, xp, in
         pre.append(prod if m is None else prod * m)
         del prod
     del g, m
+    win = _Windows(scales.window_cascade, t, gaussian_filter, xp)
     for k, _ in pairs:
-        S = xp.stack([_lattice_smooth(a, scales.rho_grid[k], ds, t, gaussian_filter) for a in pre])
+        S = win.at(ds, pre, scales.rho_grid[k], ds)
         lev.add(S, lo, s, k, scales)
         del S
+    del win
     lev.end_scale(s)
     return True
 
@@ -1876,6 +1930,7 @@ def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, 
             sup = None if support is None else support[crop]
             grads = _gradients(block[crop], s, t, gaussian_filter, xp, sup)
             lat = {}
+            win = _Windows(scales.window_cascade, t, gaussian_filter, xp)
             R = xp.zeros(core, dtype=xp.float32) if want else None
             for k, _ in pairs:
                 d = step[k]
@@ -1906,7 +1961,7 @@ def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, 
                         del g, sp
                         lat[d] = (pre, tuple(a.start for a in lreg))
                     pre, lstart = lat[d]
-                    S = xp.stack([_lattice_smooth(a, r, d, t, gaussian_filter) for a in pre])
+                    S = win.at(d, pre, r, d)
                     level(d).add(S, lstart, s, k, scales)
                     del S
                     continue
@@ -1927,7 +1982,7 @@ def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, 
                 if want:
                     R += tr
                 del S, w, tr
-            del grads, lat
+            del grads, lat, win
             if want:
                 R = R.astype(xp.float64)
                 num += R * math.log(s)

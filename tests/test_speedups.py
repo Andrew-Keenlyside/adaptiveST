@@ -411,3 +411,95 @@ def test_stream_maps_staged_small_type_inputs_are_the_same_maps(tmp_path):
     for k in ("tissue", "mask", "sigma", "rho", "noise", "dir", "eigenvalues"):
         a, b = np.asarray(out[False][k][:]), np.asarray(out[True][k][:])
         assert np.array_equal(a, b, equal_nan=True) if a.dtype.kind == "f" else np.array_equal(a, b), k
+
+
+def test_new_approximate_settings_serialise_and_are_checked():
+    """noise_layer_terms, window_cascade and k_stride: left out of the saved settings at their defaults, read
+    back when set, bad values refused."""
+    assert not {"noise_layer_terms", "window_cascade", "k_stride"} & set(AdaptiveScales(passes=1).as_dict())
+    s = AdaptiveScales(passes=1, noise_layer_terms=8, window_cascade=True, k_stride=4)
+    assert AdaptiveScales.from_dict(s.as_dict()) == s
+    for bad in (dict(noise_layer_terms=1), dict(noise_layer_terms=-2), dict(k_stride=3)):
+        with pytest.raises(ValueError):
+            AdaptiveScales(**bad)
+
+
+def test_band_functions_fit_a_straight_line_exactly():
+    """The least-squares fit by the piecewise-linear functions of the band index reproduces any weight that is
+    linear in the band index (the functions sum to 1 at every band)."""
+    from adaptivest.local_noise import band_hats
+
+    H = band_hats(50, 8)
+    assert H.shape == (8, 50) and np.allclose(H.sum(0), 1.0)
+    w = 3.0 + 0.25 * np.arange(50)
+    np.testing.assert_allclose(H.T @ np.linalg.solve(H @ H.T, H @ w), w, rtol=1e-12)
+
+
+@pytest.mark.parametrize("gpu", [False, True])
+def test_band_weighted_transform_is_the_weighted_sum_of_the_bands(gpu):
+    from adaptivest import local_noise as LN
+
+    xp, _ = _xp_gf(gpu)
+    rng = np.random.default_rng(3)
+    pshape, nb = (20, 18, 16), 6
+    F = xp.fft.rfftn(xp.asarray(rng.standard_normal(pshape).astype(np.float32))).astype(xp.complex64)
+    shell = xp.asarray(rng.integers(-1, nb, F.shape).astype(np.int32))
+    phi = rng.uniform(0.2, 2.0, nb).astype(np.float32)
+    buf = None if xp is np else xp.empty_like(F)
+    ref = sum(float(phi[b]) * LN._band_field(F, shell, b, pshape, buf) for b in range(nb))
+    got = LN._weighted_field(F, shell, phi, pshape, buf)
+    assert float(xp.abs(got - ref).max()) <= 1e-5 * float(xp.abs(ref).max())
+
+
+def test_noise_layer_from_terms_is_close_to_every_band_and_the_same_both_routes():
+    """noise_layer_terms: the layer drawn from the fitted band weights follows the every-band layer (the same
+    white noise), with the same power to a few percent; the kept-maps route gives the same layer."""
+    from adaptivest.local_noise import LocalNoise, padded_shape, white_noise
+
+    tile = _tubes(48, noise=1.2)
+    org = (3, -5, 8)
+    w = white_noise(org, padded_shape(tile.shape, 16.0))
+    full = LocalNoise(tile, 8.0, 16.0, sgf, np, origin=org, white=w.copy(), stream=True).layer()
+    fit = LocalNoise(tile, 8.0, 16.0, sgf, np, origin=org, white=w.copy(), stream=True, terms=6).layer()
+    kept = LocalNoise(tile, 8.0, 16.0, sgf, np, origin=org, white=w.copy(), terms=6).layer()
+    np.testing.assert_array_equal(fit, kept)
+    r = np.corrcoef(full.ravel(), fit.ravel())[0, 1]
+    assert r > 0.95, r
+    assert abs(fit.std() / full.std() - 1.0) < 0.05
+
+
+def test_window_cascade_is_close_to_each_window_from_the_products():
+    """window_cascade: each window from the last one, close to the direct windows away from the faces; off,
+    the direct windows (the numbers as before)."""
+    rng = np.random.default_rng(2)
+    pre = [sgf(rng.standard_normal((40, 40, 40)), 1.0).astype(np.float32) for _ in range(6)]
+    direct, casc = AD._Windows(False, 3.0, sgf, np), AD._Windows(True, 3.0, sgf, np)
+    inner = (slice(None),) + (slice(14, -14),) * 3
+    for r in (2.83, 4.0, 5.66, 8.0):
+        Sd, Sc = direct.at(2, pre, r, 2), casc.at(2, pre, r, 2)
+        np.testing.assert_array_equal(Sd, np.stack([AD._lattice_smooth(a, r, 2, 3.0, sgf) for a in pre]))
+        assert np.abs(Sc - Sd)[inner].max() <= 0.02 * np.abs(Sd[inner]).max(), r
+
+
+@pytest.mark.parametrize("window, cap", [(32.0, 2), (64.0, 4), (32.0, 4)])
+def test_k_stride(window, cap):
+    """k_stride at what the cell allows: the same K; above it (4 at a 2-voxel cell) the same K at the windows
+    below 8 voxels, and close at the window of 8 (on every 4th voxel)."""
+    from adaptivest import local_noise as LN
+
+    n = 131
+    tile = _tubes(n, noise=1.5)
+    sup = (_tubes(n, noise=1.0, seed=5) > -0.5).astype(np.float32)
+    region = (slice(56, 76), slice(52, 84), slice(60, 72))
+    rows = {}
+    for k in (0, cap):
+        sc = AdaptiveScales(rho_max=8.0, noise_window=window, passes=1, truncate=3.0, k_stride=k)
+        noisy = tile + LN.LocalNoise(tile, sc.rho_max, sc.noise_window, sgf, np, origin=(0, 0, 0)).layer()
+        rows[k] = LN.KMaps(tile, noisy, sup, sc, sgf, np, region=region)._row(0.5)
+    above = LN.cell(window) < cap
+    for i, (a, b) in enumerate(zip(rows[0], rows[cap])):
+        assert a.shape == b.shape
+        if above and i == len(rows[0]) - 1:
+            assert np.isfinite(b).all() and np.median(np.abs(b - a) / np.maximum(np.abs(a), 1e-12)) < 0.1
+        else:
+            np.testing.assert_array_equal(a, b, err_msg=f"row {i}")

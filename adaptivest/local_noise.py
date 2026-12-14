@@ -63,6 +63,7 @@ from .adaptive import (
     _kernel,
     _lattice_reach,
     _radius,
+    _Windows,
     eigvals_sym3,
     perturbation_factor,
     smallest_eigvec,
@@ -265,6 +266,30 @@ def _fused_kernel(name):
     return _FUSED[name]
 
 
+def band_hats(nb: int, terms: int) -> np.ndarray:
+    """(*terms*, *nb*) piecewise-linear functions of the band index: function j is 1 at band
+    ``j (nb - 1) / (terms - 1)``, falling linearly to 0 at its neighbours' peaks."""
+    t = np.linspace(0.0, nb - 1.0, int(terms))
+    return np.clip(1.0 - np.abs(np.arange(nb)[None, :] - t[:, None]) / (t[1] - t[0]), 0.0, None)
+
+
+def _weighted_field(F, shell, phi, pshape, buf):
+    """The half spectrum *F* with band b's coefficients times ``phi[b]`` (none below the first band), back in
+    space (float32, *pshape*); on the GPU through *buf* as :func:`_band_field`."""
+    if isinstance(F, np.ndarray):
+        w = np.concatenate([[0.0], np.asarray(phi, np.float64)]).astype(np.float32)
+        return np.fft.irfftn(F * w[shell + 1], s=pshape, axes=(0, 1, 2)).astype(np.float32)
+    import cupy as cp
+    import cupyx.scipy.fft as cfft
+
+    if "weighted" not in _FUSED:
+        _FUSED["weighted"] = cp.ElementwiseKernel(
+            "complex64 F, int32 shell, raw float32 phi", "complex64 out",
+            "out = (shell >= 0) ? F * phi[shell] : complex<float>(0.0f, 0.0f)", "adaptivest_band_weighted")
+    _FUSED["weighted"](F, shell, cp.asarray(np.asarray(phi, np.float32)), buf)
+    return cfft.irfftn(buf, s=pshape, axes=(0, 1, 2), overwrite_x=True)
+
+
 def _band_field(F, shell, b, pshape, buf):
     """Band *b* of the half spectrum *F* back in space (float32, *pshape*): on the GPU the band is written
     into *buf* (overwritten by the transform); on the CPU ``irfftn(F * (shell == b))``."""
@@ -411,11 +436,14 @@ class LocalNoise:
     :func:`band_edges`. *stream*: the layer and the sums :meth:`share` needs are made here, one band at a
     time, and no band's map is kept (``Pn`` and ``Pt`` are None): the noise maps' memory is the bands above
     :data:`LEVEL_BAND` only, held until their turn. The same layer; the share to float32 rounding on the GPU
-    (its sum over the bands taken in band order).
+    (its sum over the bands taken in band order). *terms* (2 or more, fewer than the bands): the layer's
+    weight over the bands at each cell (the noise maps' amplitude per band) is fitted by *terms*
+    piecewise-linear functions of the band index (:func:`band_hats`, least squares) and the layer drawn with
+    one transform per function instead of one per band; the noise maps and the share are unchanged.
     """
 
     def __init__(self, tile, rho_max, noise_window, gaussian_filter, xp, origin=None, draw="host", white=None,
-                 keep_totals=True, bands=0, stream=False):
+                 keep_totals=True, bands=0, stream=False, terms=0):
         ndi = _ndi(xp)
         self.white = white
         self.origin = None if origin is None else tuple(int(o) for o in origin)
@@ -492,10 +520,16 @@ class LocalNoise:
         wt = self._share_weights()
         self._ptw = None if keep_totals and not stream else xp.zeros(cells, dtype=xp.float32)
         self._layer = self._sn = None
+        self.terms = int(terms) if 2 <= int(terms) < nb else 0
+        self.hats = band_hats(nb, self.terms) if self.terms else None
         Pn = Pt = None
         if stream:
-            Fw = xp.fft.rfftn(self._white())
-            layer = xp.zeros(pshape, dtype=xp.float32)
+            if self.terms:
+                # each cell's band weights projected on the functions (sum_b hat_j(b) w_b), the fit made after
+                fit = [xp.zeros(cells, dtype=xp.float32) for _ in range(self.terms)]
+            else:
+                Fw = xp.fft.rfftn(self._white())
+                layer = xp.zeros(pshape, dtype=xp.float32)
             sn = xp.zeros(cells, dtype=xp.float32)
             for b in range(nb):
                 e = held.pop(b) if b in held else _cell_power(_band_field(F, shell, b, pshape, buf), c, xp)
@@ -505,10 +539,23 @@ class LocalNoise:
                 self._ptw += w * tot
                 sn += w * pn
                 del tot
-                fld = _band_field(Fw, shell, b, pshape, buf)
-                self.up.axpy(xp.sqrt(pn / max(self.frac[b], 1e-30)), fld, layer)
-                del fld, pn
-            del F, Fw, buf
+                amp = xp.sqrt(pn / max(self.frac[b], 1e-30))
+                del pn
+                if self.terms:
+                    for j in np.flatnonzero(self.hats[:, b]):
+                        fit[j] += np.float32(self.hats[j, b]) * amp
+                else:
+                    fld = _band_field(Fw, shell, b, pshape, buf)
+                    self.up.axpy(amp, fld, layer)
+                    del fld
+                del amp
+            del F
+            if self.terms:
+                layer = self._fitted_layer(fit, shell, buf)
+                del fit
+            else:
+                del Fw
+            del buf
             self._layer, self._sn, shell = layer, sn, None
         else:
             # each band's noise map written over its band power once that is read (with keep_totals False the
@@ -556,6 +603,14 @@ class LocalNoise:
             return layer[crop]
         if self.Pn is None:
             raise RuntimeError("the streamed layer was taken already")
+        if self.terms:
+            proj = [xp.zeros(self.cells, dtype=xp.float32) for _ in range(self.terms)]
+            for b in range(self.nb):
+                amp = xp.sqrt(self.Pn[b] / max(self.frac[b], 1e-30))
+                for j in np.flatnonzero(self.hats[:, b]):
+                    proj[j] += np.float32(self.hats[j, b]) * amp
+                del amp
+            return self._fitted_layer(proj, self.shell, None)[crop]
         Fw = xp.fft.rfftn(self._white())
         layer = xp.zeros(self.pshape, dtype=xp.float32)
         buf = None if xp is np else xp.empty_like(Fw)
@@ -565,6 +620,26 @@ class LocalNoise:
             del fld
         del Fw, buf
         return layer[crop]
+
+    def _fitted_layer(self, proj, shell, buf):
+        """The layer (padded tile) from each cell's projections *proj* of its band weights on the functions
+        ``self.hats``: the least-squares coefficients, and each function's band-weighted draw of the white
+        noise added with its coefficients interpolated to the voxels."""
+        xp, H = self.xp, self.hats
+        mix = np.linalg.inv(H @ H.T)
+        Fw = xp.fft.rfftn(self._white())
+        if buf is None and xp is not np:
+            buf = xp.empty_like(Fw)
+        layer = xp.zeros(self.pshape, dtype=xp.float32)
+        for j in range(self.terms):
+            a = xp.zeros(proj[0].shape, dtype=xp.float32)
+            for k in range(self.terms):
+                a += np.float32(mix[j, k]) * proj[k]
+            fld = _weighted_field(Fw, shell, H[j], self.pshape, buf)
+            self.up.axpy(a, fld, layer)
+            del fld, a
+        del Fw, buf
+        return layer
 
     def share(self):
         """The noise's share of the gradient power at :data:`SIGMA0`, at each voxel of the tile."""
@@ -619,9 +694,12 @@ def _directions(S, xp, want_s=False):
     return e, Sf
 
 
-def _lattice_step(r, c):
-    """The lattice step K's tensor at window *r* is computed on: 1, 2 or 4 voxels, dividing the cell *c*."""
+def _lattice_step(r, c, cap=0):
+    """The lattice step K's tensor at window *r* is computed on: 1, 2 or 4 voxels, dividing the cell *c*;
+    with *cap* (1, 2 or 4, :attr:`AdaptiveScales.k_stride`) at most *cap*, whatever the cell."""
     d = 1 if r < 2.8 else (2 if r < 8 else 4)
+    if cap:
+        return min(d, int(cap))
     d = min(d, c)
     while c % d:
         d //= 2
@@ -706,7 +784,7 @@ class KMaps:
         """
         xp, gf, t, c = self.xp, self.gf, self.scales.truncate, self.c
         pool = lambda a: gf(a, self.sw, mode="nearest", truncate=3.0)  # noqa: E731
-        steps = [_lattice_step(r, c) for r in self.scales.rho_grid]
+        steps = [_lattice_step(r, c, getattr(self.scales, "k_stride", 0)) for r in self.scales.rho_grid]
         # Everything on the part of the tile the measured cells read (each window's reach of them), its
         # start on a node of every lattice: the same values there as on the whole tile.
         dmax = max(steps)
@@ -723,12 +801,21 @@ class KMaps:
             self.noisy = self.support = sup = None  # (*last*: no other scale is measured from them)
         pre = {}
         row = []
+        win = _Windows(True, t, gf, xp) if getattr(self.scales, "window_cascade", False) else None
         for i, (r, d) in enumerate(zip(self.scales.rho_grid, steps)):
-            crop = tuple(slice(a // d, h // d) for a, h in zip(self.lo, self.hi))
+            # the nodes covering the measured cells (a step above the cell: the nodes whose span holds them)
+            crop = tuple(slice(a // d, -(-h // d)) for a, h in zip(self.lo, self.hi))
             if d > 1 and d not in pre:
-                pre = {d: [_presmoothed(g, d, t, gf, xp) for g in grads]}
-            if d > 1 and all(e == d for e in steps[i + 1 :]):
-                grads = None  # the later rhos need only these pre-smoothed products
+                if d > c and d // 2 in pre:
+                    # a step above the cell: the half step's products smoothed by the rest of d/2, every 2nd node
+                    h = d // 2
+                    rest = math.sqrt((d / 2.0) ** 2 - (h / 2.0) ** 2) / h
+                    pre = {d: [[xp.ascontiguousarray(gf(a, rest, mode="nearest", truncate=t)[::2, ::2, ::2])
+                                for a in ps] for ps in pre[h]]}
+                else:
+                    pre = {d: [_presmoothed(g, d, t, gf, xp) for g in grads]}
+            if d > 1 and all(e == d or e > c for e in steps[i + 1 :]):
+                grads = None  # the later rhos need only these pre-smoothed products (or ones made from them)
             if d == 1:
                 # this window's reach of the cells only
                 rr = _radius(r, t)
@@ -738,20 +825,23 @@ class KMaps:
                            for a, h, g, q in zip(self.lo, self.hi, G, sub))
                 S0 = _lattice_tensor([q[sub] for q in grads[0]], r, d, t, gf, xp, at)
             else:
-                at = tuple(slice((a - g.start) // d, (h - g.start) // d) for a, h, g in zip(self.lo, self.hi, G))
-                S0 = _lattice_finish(pre[d][0], r, d, t, gf, xp, at)
+                at = tuple(slice((a - g.start) // d, -(-(h - g.start) // d)) for a, h, g in zip(self.lo, self.hi, G))
+                S0 = self._windowed(win, 0, pre[d][0], r, d, at)
             e0, Sf = _directions(S0, xp, want_s=True)
             del S0
             if d == 1:
                 S1 = _lattice_tensor([q[sub] for q in grads[1]], r, d, t, gf, xp, at)
             else:
-                S1 = _lattice_finish(pre[d][1], r, d, t, gf, xp, at)
+                S1 = self._windowed(win, 1, pre[d][1], r, d, at)
             th2 = _angles2(S1, e0, xp)
             del S1, e0
             m = self.valid[::d, ::d, ::d][crop] & xp.isfinite(Sf) & (Sf > 0)
             Sf = xp.where(m, Sf, 0.0).astype(xp.float32)
             th2 = xp.where(m, th2, 0.0).astype(xp.float32)
-            cc = c // d
+            if d > c:
+                # each node's values for every cell of its span, then the measured cells
+                Sf, th2, m = (self._to_cells(a, d) for a in (Sf, th2, m))
+            cc = max(1, c // d)
             m1 = m & (th2 < V_RANDOM / 2)
             K0 = pool(_bsum(th2 * m1, cc)) / xp.maximum(pool(_bsum(Sf * m1, cc)), 1e-30)
             del m1
@@ -766,6 +856,23 @@ class KMaps:
             del th2, Sf, m, m2, K0
         del grads, pre
         return row
+
+    def _windowed(self, win, which, pre, r, d, at):
+        """(6, ...) tensor at window *r* on the *d* lattice over the nodes *at*, from *pre* (the tile's products,
+        *which* 0, or the noisy copy's, 1): :func:`_lattice_finish`, or with *win* (window_cascade) from the
+        last window on this lattice."""
+        if win is None:
+            return _lattice_finish(pre, r, d, self.scales.truncate, self.gf, self.xp, at)
+        return self.xp.ascontiguousarray(win.at((which, d), pre, r, d)[(slice(None),) + tuple(at)])
+
+    def _to_cells(self, a, d):
+        """Values at the nodes of a lattice step *d* above the cell, each repeated over the cells of its span,
+        over the measured cells."""
+        xp, rep = self.xp, d // self.c
+        for ax in range(3):
+            a = xp.repeat(a, rep, axis=ax)
+        off = tuple((lo % d) // self.c for lo in self.lo)
+        return xp.ascontiguousarray(a[tuple(slice(o, o + n) for o, n in zip(off, self.cells))])
 
     def park(self, on_host: bool):
         """Move the tile, its noisy copy and the masks to host memory (*on_host*) or back to the device,
