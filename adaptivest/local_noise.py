@@ -111,7 +111,7 @@ def band_edges(rho_max: float, noise_window: float, bands: int = 0) -> np.ndarra
     return np.concatenate([[kres], inner, [math.sqrt(3.0) / 2.0 + 1e-6]])
 
 
-def white_noise(origin, shape, workers: int = 8) -> np.ndarray:
+def white_noise(origin, shape, workers: int = 8, out=None) -> np.ndarray:
     """Unit white noise (host float32, *shape*) for the voxels ``[origin, origin + shape)`` of a volume.
 
     The value at a voxel depends only on its position in the volume, never on
@@ -119,13 +119,17 @@ def white_noise(origin, shape, workers: int = 8) -> np.ndarray:
     voxels from voxel 0 and each block is drawn by a generator seeded with
     :data:`SEED` and the block's index. *origin* may be negative (a halo beyond
     the volume's first face). *workers* threads draw rows of blocks at once (each block has its own
-    generator, so the numbers do not depend on it).
+    generator, so the numbers do not depend on it). *out*: a float32 array of *shape* to draw into (e.g.
+    page-locked memory the GPU copies from), returned.
     """
     lo = np.asarray([int(o) for o in origin], dtype=np.int64)
     shape = tuple(int(n) for n in shape)
     hi = lo + np.asarray(shape, dtype=np.int64)
     B = DRAW_BLOCK
-    out = np.empty(shape, dtype=np.float32)
+    if out is None:
+        out = np.empty(shape, dtype=np.float32)
+    elif tuple(out.shape) != shape or out.dtype != np.float32:
+        raise ValueError(f"out {out.shape} {out.dtype} is not float32 {shape}")
     first, last = lo // B, -(-hi // B)
 
     def row(bz):

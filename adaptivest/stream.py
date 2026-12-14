@@ -86,6 +86,32 @@ def fft_side(n: int, step: int = 2) -> int:
     return m
 
 
+class _Staging:
+    """Page-locked host buffers of a fixed size in two sets, used in turn: the reader thread fills one box's
+    inputs while the GPU copies the previous box's from the other. Copies from page-locked memory run at the
+    bus's rate; from ordinary memory the driver stages them through a buffer of its own."""
+
+    def __init__(self, cap, kinds):
+        import cupyx
+
+        self.cap = int(cap)
+        self.sets = [{k: cupyx.empty_pinned(self.cap, np.dtype(dt)) for k, dt in kinds.items()} for _ in range(2)]
+
+    def get(self, slot, key, shape):
+        """Set *slot*'s buffer *key* as an array of *shape*; None when it does not fit (or there is no slot)."""
+        n = int(np.prod(shape))
+        if slot is None or key not in self.sets[slot] or n > self.cap:
+            return None
+        return self.sets[slot][key][:n].reshape(shape)
+
+
+def _sent_dtype(dtype) -> np.dtype:
+    """The type an image goes to the GPU in: its own when it is a small integer or float16 (made float32
+    there, the same values), else float32."""
+    dt = np.dtype(dtype)
+    return dt if (dt.kind in "ui" and dt.itemsize <= 2) or dt == np.float16 else np.dtype(np.float32)
+
+
 @contextlib.contextmanager
 def _stream_ordered_allocator(xp, use: bool):
     """cupy allocates with cudaMallocAsync in this thread while open (when *use* and the device supports
@@ -123,6 +149,7 @@ def stream_maps(
     log=print,
     fft_sizes: bool = True,
     async_alloc: bool = True,
+    pinned: bool = True,
 ):
     """Adaptive tensor maps of a large volume, box by box on one GPU, into a zarr group.
 
@@ -157,6 +184,10 @@ def stream_maps(
     async_alloc : bool
         Allocate on the GPU with cudaMallocAsync while running (where supported): less memory held beyond
         the live arrays, so larger boxes fit.
+    pinned : bool
+        Stage each box's inputs in page-locked host memory (two sets of the largest padded box: image and
+        mask in their stored type when that is a small integer, white noise float32), copied to the GPU at
+        the bus's rate. The image and mask go in their stored type and are made float32 on the GPU.
 
     Returns
     -------
@@ -169,10 +200,11 @@ def stream_maps(
     gpu = xp is not np
     with _stream_ordered_allocator(xp, async_alloc) as stream_ordered:
         return _stream_maps(image, out, scales, xp, gf, gpu, mask, box, chunk, shrink, resume, log, fft_sizes,
-                            stream_ordered)
+                            stream_ordered, pinned)
 
 
-def _stream_maps(image, out, scales, xp, gf, gpu, mask, box, chunk, shrink, resume, log, fft_sizes, stream_ordered):
+def _stream_maps(image, out, scales, xp, gf, gpu, mask, box, chunk, shrink, resume, log, fft_sizes, stream_ordered,
+                 pinned):
     import zarr
 
     img = _level0(image)
@@ -202,11 +234,29 @@ def _stream_maps(image, out, scales, xp, gf, gpu, mask, box, chunk, shrink, resu
         done = {}
     g = zarr.open_group(str(out), mode="r+")
     boxes = [(lo, hi) for lo, hi in _boxes(shape, box) if ",".join(map(str, lo)) not in done]
-    T = dict(gpu=0.0, read_wait=0.0, write_wait=0.0)
+    send = _sent_dtype(img.dtype)
+    staging = None
+    if gpu and pinned and boxes:
+        sides = [min(box, n) + 2 * H for n in shape]
+        cap = int(np.prod([fft_side(m, c) if fft_sizes else -(-m // c) * c for m in sides]))
+        kinds = {"img": send}
+        if msk is not None:
+            kinds["sup"] = np.uint8
+        if scales.noise_draw == "host":
+            kinds["white"] = np.float32
+        staging = _Staging(cap, kinds)
+    T = dict(gpu=0.0, read_wait=0.0, write_wait=0.0, upload=0.0, tensor=0.0, eigen_maps=0.0, download=0.0)
+
+    def mark(key, t0):
+        if gpu:
+            xp.cuda.Device().synchronize()
+        T[key] += time.time() - t0
+        return time.time()
     t_start = time.time()
 
-    def read(lo, hi):
-        """The box's mask (shrunk to its mask voxels) and its padded image and support, on the host."""
+    def read(lo, hi, slot=None):
+        """The box's mask (shrunk to its mask voxels) and its padded image and support, on the host (in
+        staging set *slot*)."""
         sl = tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))
         tissue = np.ones(tuple(int(b - a) for a, b in zip(lo, hi)), bool) if msk is None else np.asarray(msk[sl]) != 0
         if not tissue.any():
@@ -217,25 +267,41 @@ def _stream_maps(image, out, scales, xp, gf, gpu, mask, box, chunk, shrink, resu
             tissue = tissue[tuple(slice(int(e[0]), int(e[-1]) + 1) for e in ext)]
             origin = tuple(o + int(e[0]) for o, e in zip(origin, ext))
         size = tissue.shape
-        return (origin, size, tissue) + padded(origin, size)
+        return (origin, size, tissue) + padded(origin, size, slot)
 
-    def padded(origin, size):
-        """The padded image, its support, and the noise layer's white noise drawn ahead (host draw only), for
-        the box grown (with *fft_sizes*) to a padded side the FFTs are fast on."""
+    def padded(origin, size, slot=None):
+        """The padded image (as *send*), its support (bool or uint8), and the noise layer's white noise drawn
+        ahead (host draw only), for the box grown (with *fft_sizes*) to a padded side the FFTs are fast on; in
+        staging set *slot* when given and they fit."""
         if fft_sizes:
             size = tuple(fft_side(n + 2 * H, c) - 2 * H for n in size)
-        pad = _read_padded(img, origin, size, H)
-        sup = None if msk is None else (_read_padded(msk, origin, size, H) != 0).astype(np.float32)
+        pad = _read_padded(img, origin, size, H, dtype=send)
+        buf = None if staging is None else staging.get(slot, "img", pad.shape)
+        if buf is not None:
+            buf[...] = pad
+            pad = buf
+        sup = None
+        if msk is not None:
+            m = _read_padded(msk, origin, size, H, dtype=None)
+            buf = None if staging is None else staging.get(slot, "sup", m.shape)
+            sup = np.not_equal(m, 0) if buf is None else np.not_equal(m, 0, out=buf.view(bool))
+            del m
         white = None
         if scales.noise_draw == "host":
-            white = white_noise(tuple(o - H for o in origin), padded_shape(pad.shape, scales.noise_window))
+            wshape = padded_shape(pad.shape, scales.noise_window)
+            white = white_noise(tuple(o - H for o in origin), wshape,
+                                out=None if staging is None else staging.get(slot, "white", wshape))
         return pad, sup, white
 
     def compute(origin, size, tissue, pad, sup, white):
         """Tensor, scale maps and eigen-analysis of one box; host arrays to store."""
         got = {}
+        t0 = time.time()
         p = xp.asarray(pad)
-        s_ = None if sup is None else xp.asarray(sup)
+        p = p if p.dtype == xp.float32 else p.astype(xp.float32)
+        s_ = None if sup is None else xp.asarray(sup).astype(xp.float32)
+        white = None if white is None else xp.asarray(white)
+        t0 = mark("upload", t0)
         S = adaptive_tensor_block(p, scales, gaussian_filter=gf, tensor_dtype=xp.float32, xp=xp, maps=got,
                                   margin=H, support=s_, origin=tuple(o - H for o in origin), white=white,
                                   core_only=True)
@@ -246,6 +312,7 @@ def _stream_maps(image, out, scales, xp, gf, gpu, mask, box, chunk, shrink, resu
             S = xp.ascontiguousarray(S[(slice(None),) + keep])
         maps = {k: got[k][keep] for k in ("sigma", "rho", "noise")}
         del got
+        t0 = mark("tensor", t0)
         if gpu:
             E = eigen_gpu(S)
             d, ev = E["direction"], E["values"]
@@ -261,7 +328,9 @@ def _stream_maps(image, out, scales, xp, gf, gpu, mask, box, chunk, shrink, resu
             res[k] = xp.where(usable, v.astype(xp.float32), nan)
         res["dir"] = xp.where(usable[..., None], xp.moveaxis(d, 0, -1), nan)
         res["eigenvalues"] = xp.where(usable[..., None], xp.moveaxis(ev, 0, -1), nan)
+        t0 = mark("eigen_maps", t0)
         host = {k: (v.get() if gpu else np.asarray(v)) for k, v in res.items()}
+        mark("download", t0)
         del res, d, ev, maps, usable, t
         _release()
         return host
@@ -300,13 +369,14 @@ def _stream_maps(image, out, scales, xp, gf, gpu, mask, box, chunk, shrink, resu
 
     n_tis = n_use = n_run = 0
     with ThreadPoolExecutor(1) as rpool, ThreadPoolExecutor(1) as wpool:
-        nxt = rpool.submit(read, *boxes[0]) if boxes else None
+        nxt = rpool.submit(read, *boxes[0], 0) if boxes else None
         pending = None
         for i, (lo, hi) in enumerate(boxes):
             t0 = time.time()
             item = nxt.result()
             T["read_wait"] += time.time() - t0
-            nxt = rpool.submit(read, *boxes[i + 1]) if i + 1 < len(boxes) else None
+            # the next box's inputs in the other staging set: this box's are read by the GPU until compute ends
+            nxt = rpool.submit(read, *boxes[i + 1], (i + 1) % 2) if i + 1 < len(boxes) else None
             key = ",".join(str(int(v)) for v in lo)
             if item is None:
                 done[key] = [0, 0, 0.0]

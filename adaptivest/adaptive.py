@@ -2201,8 +2201,9 @@ def _mirror_index(lo: int, hi: int, n: int) -> np.ndarray:
     return np.where(i < n, i, p - i)
 
 
-def _read_padded(volume, origin, size, halo):
-    """The region ``[origin - halo, origin + size + halo)`` of *volume*, float32, mirrored beyond its faces.
+def _read_padded(volume, origin, size, halo, dtype=np.float32):
+    """The region ``[origin - halo, origin + size + halo)`` of *volume*, as *dtype* (None: the volume's own),
+    mirrored beyond its faces.
 
     Beyond a face the volume is reflected about the face voxel (``numpy.pad`` mode "reflect", repeated
     for halos longer than the volume). A mirror keeps the image's texture and noise statistics; a
@@ -2213,10 +2214,10 @@ def _read_padded(volume, origin, size, halo):
     shape = np.asarray(volume.shape)
     lo, hi = np.asarray(origin) - halo, np.asarray(origin) + np.asarray(size) + halo
     if np.all(lo >= 0) and np.all(hi <= shape):
-        return np.asarray(volume[tuple(slice(int(x), int(y)) for x, y in zip(lo, hi))], np.float32)
+        return np.asarray(volume[tuple(slice(int(x), int(y)) for x, y in zip(lo, hi))], dtype)
     idx = [_mirror_index(int(a), int(b), int(n)) for a, b, n in zip(lo, hi, shape)]
     box = tuple(slice(int(i.min()), int(i.max()) + 1) for i in idx)
-    a = np.asarray(volume[box], np.float32)
+    a = np.asarray(volume[box], dtype)
     return a[np.ix_(*[i - int(i.min()) for i in idx])]
 
 

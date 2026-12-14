@@ -385,3 +385,29 @@ def test_fft_side_is_the_next_7_smooth_multiple():
 
     assert [fft_side(n) for n in (512, 584, 664, 600, 601)] == [512, 588, 672, 600, 630]
     assert fft_side(97, 4) == 100 and fft_side(1, 2) == 2
+
+
+def test_stream_maps_staged_small_type_inputs_are_the_same_maps(tmp_path):
+    """GPU: a uint8 volume sent in its own type from page-locked staging (made float32 on the GPU) gives the
+    same stored maps as sending float32 from ordinary memory."""
+    cp = pytest.importorskip("cupy")
+    try:
+        cp.cuda.runtime.getDeviceCount()
+    except Exception:  # noqa: BLE001
+        pytest.skip("no GPU")
+    import zarr
+
+    from adaptivest import stream_maps
+
+    sc = AdaptiveScales(rho_max=4.0, noise_window=16.0, passes=1, truncate=3.0, scale_window=1.0)
+    vol = np.clip(_tubes(56) * 120 + 60, 0, 255).astype(np.uint8)
+    mask = (vol > 90).astype(np.uint8)
+    out = {}
+    for staged in (False, True):
+        p = str(tmp_path / f"s{int(staged)}.zarr")
+        stream_maps(vol if staged else vol.astype(np.float32), p, sc, mask=mask, box=32, chunk=16, gpu=True,
+                    log=None, pinned=staged)
+        out[staged] = zarr.open_group(p, mode="r")
+    for k in ("tissue", "mask", "sigma", "rho", "noise", "dir", "eigenvalues"):
+        a, b = np.asarray(out[False][k][:]), np.asarray(out[True][k][:])
+        assert np.array_equal(a, b, equal_nan=True) if a.dtype.kind == "f" else np.array_equal(a, b), k
