@@ -319,3 +319,61 @@ def test_core_only_is_the_core_of_the_full_return(opts):
     assert sorted(m_full) == sorted(m_core)
     for k in m_full:
         np.testing.assert_array_equal(m_core[k], m_full[k][core], err_msg=k)
+
+
+def _xp_gf(gpu):
+    if not gpu:
+        return np, sgf
+    cp = pytest.importorskip("cupy")
+    try:
+        cp.cuda.runtime.getDeviceCount()
+    except Exception:  # noqa: BLE001
+        pytest.skip("no GPU")
+    import cupyx.scipy.ndimage as cndi
+
+    return cp, cndi.gaussian_filter
+
+
+@pytest.mark.parametrize("gpu", [False, True])
+def test_lattice_gradient_scale_is_the_same_numbers(gpu):
+    """The normalised-convolution gradients times a lattice step's 1/d (GPU: one fused kernel per gradient,
+    written over its derivative): the unfused expression's numbers."""
+    xp, gf = _xp_gf(gpu)
+    v = xp.asarray(_tubes(36, noise=1.0))
+    m = xp.asarray((_tubes(36, noise=1.0, seed=3) > 0.2).astype(np.float32))
+    for d in (2.0, 4.0):
+        got = AD._ndc_gradients(m * v, m, 1.3, 3.0, gf, xp, scale=d)
+        # the unfused route, with inv2 / d
+        c = gf(m, 1.3, mode="nearest", truncate=3.0)
+        cv = gf(m * v, 1.3, mode="nearest", truncate=3.0)
+        ok = c > 1e-3
+        inv2 = xp.where(ok, 1.0 / xp.where(ok, c, 1.0) ** 2, 0.0).astype(xp.float32) / np.float32(d)
+        ref = [((gf(m * v, 1.3, order=o, mode="nearest", truncate=3.0) * c
+                 - cv * gf(m, 1.3, order=o, mode="nearest", truncate=3.0)) * inv2).astype(xp.float32)
+               for o in ([1, 0, 0], [0, 1, 0], [0, 0, 1])]
+        for a, b in zip(got, ref):
+            assert a.dtype == xp.float32 and bool((a == b).all())
+
+
+@pytest.mark.parametrize("gpu", [False, True])
+def test_noise_one_band_at_a_time_is_the_kept_maps_route(gpu):
+    """LocalNoise with *stream* (each band's power, noise map and layer part made in turn, no band map kept):
+    the same layer; the share to float32 rounding (bitwise on the CPU, where both sum the bands in order)."""
+    from adaptivest.local_noise import LocalNoise, padded_shape, white_noise
+
+    xp, gf = _xp_gf(gpu)
+    tile = _tubes(45, noise=1.2)[:, :44, :43]
+    org = (-7, 5, 11)
+    w = white_noise(org, padded_shape(tile.shape, 16.0))
+    kept = LocalNoise(xp.asarray(tile), 6.0, 16.0, gf, xp, origin=org, white=w.copy(), keep_totals=False)
+    one = LocalNoise(xp.asarray(tile), 6.0, 16.0, gf, xp, origin=org, white=w.copy(), stream=True)
+    assert one.Pn is None and one.Pt is None and one.shell is None
+    a, b = kept.layer(), one.layer()
+    assert a.shape == tile.shape and bool((a == b).all())
+    sa, sb = kept.share(), one.share()
+    if gpu:
+        assert float(xp.abs(sa - sb).max()) <= 1e-6 * float(xp.abs(sa).max())
+    else:
+        assert bool((sa == sb).all())
+    with pytest.raises(RuntimeError):
+        one.layer()

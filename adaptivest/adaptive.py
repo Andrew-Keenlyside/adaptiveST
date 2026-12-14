@@ -398,11 +398,16 @@ def _ndc_gradients(mv, m, s, truncate, gaussian_filter, xp, scale=1.0):
     one-axis passes and each gradient is formed as soon as its two derivatives exist, so no more arrays are
     held at once than with one call per filtered array: the same numbers."""
     f1 = _filter1d_of(gaussian_filter)
+    fused = xp is not np and all(a.dtype == xp.float32 for a in (mv, m))
 
     def form(dv, dc, c, cv, inv2):
+        if fused and dv.dtype == xp.float32 and dv.flags.c_contiguous:
+            return _ew("ndc_form")(dc, c, cv, inv2, dv)  # over dv, which is not read again: no temporaries
         return ((dv * c - cv * dc) * inv2).astype(xp.float32)
 
     def weights(c):
+        if fused and c.dtype == xp.float32:
+            return _ew("ndc_inv2")(c, np.float32(scale), scale != 1.0)
         ok = c > 1e-3
         inv2 = xp.where(ok, 1.0 / xp.where(ok, c, 1.0) ** 2, 0.0).astype(xp.float32)
         return inv2 if scale == 1.0 else inv2 / np.float32(scale)
@@ -851,6 +856,19 @@ def _ew(name):
         import cupy
 
         spec = {
+            # the normalised convolution's weight: 1 / c^2 where c > 1e-3 (cupy's ``c ** 2`` is powf), else 0;
+            # divided by scale when *divide*
+            "ndc_inv2": (
+                "float32 c, float32 scale, bool divide",
+                "float32 out",
+                "if (c > 1e-3f) { out = 1.0f / powf(c, 2.0f); if (divide) out = out / scale; } else { out = 0.0f; }",
+            ),
+            # a normalised-convolution gradient, (dv c - cv dc) inv2, written over dv
+            "ndc_form": (
+                "float32 dc, float32 c, float32 cv, float32 inv2",
+                "float32 dv",
+                "float a = dv * c; float b = cv * dc; dv = (a - b) * inv2;",
+            ),
             # v += w * vk, in place (v is the output)
             "axpy": ("float32 w, float32 vk", "float32 v", "v = v + w * vk;"),
             # lv = log(max(v, 1e-8)); first rho: lrho = hit ? lr0 : nan
@@ -1513,11 +1531,10 @@ def tile_scales(
     from .local_noise import KMaps, LocalNoise, pool_reach
 
     tile = xp.asarray(tile, dtype=xp.float32)
+    # the noise one band at a time (no band's map kept); its share map is made once K is measured
     ln = LocalNoise(tile, scales.rho_max, scales.noise_window, gaussian_filter, xp, origin=origin,
-                    draw=scales.noise_draw, white=white, keep_totals=False, bands=scales.noise_bands)
+                    draw=scales.noise_draw, white=white, keep_totals=False, bands=scales.noise_bands, stream=True)
     noisy = tile + ln.layer()
-    share = ln.share()
-    del ln
     P = min(int(margin), pool_reach(scales.noise_window))
     if any(n <= 2 * P for n in tile.shape):
         P = 0
@@ -1536,7 +1553,7 @@ def tile_scales(
     km = KMaps(tile, noisy, support, scales, gaussian_filter, xp, region=near)
     del noisy
     _free(xp)
-    block, share = tile[region], share[region]
+    block = tile[region]
     sup = None if support is None else support[region]
     cache = {}
 
@@ -1558,6 +1575,8 @@ def tile_scales(
         # rho and sigma are read at the core only: rho's early stop looks within log rho's smoothing of it.
         km.prepare([SIGMA0])
         _free(xp)
+        share = _region_copy(ln.share(), region, xp)
+        del ln
         focus = max(0, m - _radius(RHO_SMOOTH, t))
         if not sigma and _RHO_CROPPED and focus > 0 and all(n > 2 * focus for n in block.shape):
             # sigma comes from the blend, which reads rho at the core only: search where the core reads
@@ -1578,6 +1597,8 @@ def tile_scales(
     km.prepare([SIGMA0], release=False)
     km.park(True)
     _free(xp)
+    share = _region_copy(ln.share(), region, xp)
+    del ln
     rho = rho_map(block, scales, gaussian_filter, xp, kmap=kmap, focus=f1, support=sup)
     sig = _sigma_step(block, rho, scales, gaussian_filter, xp, focus=f1, support=sup)
     grid = scales.sigma_grid
@@ -1597,6 +1618,13 @@ def tile_scales(
     rho = rho_map(block, scales, gaussian_filter, xp, sigma=sig2, kmap=kmap, focus=f2, support=sup, variance=variance)
     del sig2
     return block, sup, int(margin) - P, sig, rho, share
+
+
+def _region_copy(a, region, xp):
+    """*a* over *region* (slices), its own array (the rest released)."""
+    if all(r.start == 0 and r.stop == n for r, n in zip(region, a.shape)):
+        return a
+    return xp.ascontiguousarray(a[region])
 
 
 def _grow(inner, pad, shape):
@@ -2107,6 +2135,9 @@ def adaptive_tensor_block(
             out[placed] = a
             maps[key] = out
     del share
+    # the blend reads rho and sigma over inner only: the rest released before it runs
+    rho = xp.ascontiguousarray(rho[inner])
+    sig = None if sig is None else xp.ascontiguousarray(sig[inner])
     bo = None if origin is None else tuple(int(o) + off for o in origin)
     so = {} if fold else None
     if whole is not None and m > 0:
@@ -2115,7 +2146,7 @@ def adaptive_tensor_block(
         wb = xp.asarray(wb, dtype=xp.float32)
         ws = None if ws is None else xp.asarray(ws, dtype=xp.float32)
         S = tensor_from_scales(
-            wb, None if fold else sig[inner], rho[inner], scales, gaussian_filter=gaussian_filter,
+            wb, None if fold else sig, rho, scales, gaussian_filter=gaussian_filter,
             tensor_dtype=tensor_dtype, xp=xp, margin=m + off, support=ws, origin=origin, sigma_out=so,
             core_only=core_only,
         )
@@ -2124,8 +2155,8 @@ def adaptive_tensor_block(
         del whole
         S = tensor_from_scales(
             block,
-            None if fold else sig[inner],
-            rho[inner],
+            None if fold else sig,
+            rho,
             scales,
             gaussian_filter=gaussian_filter,
             tensor_dtype=tensor_dtype,

@@ -404,11 +404,14 @@ class LocalNoise:
     noise layer's draw follow the volume (:func:`white_noise`); None draws one
     array per tile. *white*: that draw made ahead. *keep_totals* False keeps the bands' total powers
     (``Pt``) only as the weighted sum :meth:`share` needs (a third of the maps' memory). *bands*: see
-    :func:`band_edges`.
+    :func:`band_edges`. *stream*: the layer and the sums :meth:`share` needs are made here, one band at a
+    time, and no band's map is kept (``Pn`` and ``Pt`` are None): the noise maps' memory is the bands above
+    :data:`LEVEL_BAND` only, held until their turn. The same layer; the share to float32 rounding on the GPU
+    (its sum over the bands taken in band order).
     """
 
     def __init__(self, tile, rho_max, noise_window, gaussian_filter, xp, origin=None, draw="host", white=None,
-                 keep_totals=True, bands=0):
+                 keep_totals=True, bands=0, stream=False):
         ndi = _ndi(xp)
         self.white = white
         self.origin = None if origin is None else tuple(int(o) for o in origin)
@@ -452,49 +455,75 @@ class LocalNoise:
         sw = W / 6.0 / c
         gw = lambda a: gaussian_filter(a, sw, mode="nearest", truncate=3.0)  # noqa: E731
         box = lambda a, n: ndi.uniform_filter(a, n, mode="nearest") if n > 1 else a  # noqa: E731
-        # one array for every band's power; each band's noise map is later written over its own power
-        E = xp.empty((nb,) + cells, dtype=xp.float32)
+        self.up = Upsampler(pshape, cells, c, xp)
+        level = [b for b in range(nb) if edges[b] >= LEVEL_BAND] or [nb - 1]
         buf = None if xp is np else xp.empty_like(F)
-        for b in range(nb):
-            band = _band_field(F, shell, b, pshape, buf)
-            E[b] = _cell_power(band, c, xp)
-            del band
-        del F, buf
+        if stream:
+            # the bands that set each sub-window's level first, held until their turn below
+            held = {b: _cell_power(_band_field(F, shell, b, pshape, buf), c, xp) for b in level}
+            ref = sum(held[b] for b in level)
+        else:
+            # one array for every band's power; each band's noise map is later written over its own power
+            E = xp.empty((nb,) + cells, dtype=xp.float32)
+            for b in range(nb):
+                band = _band_field(F, shell, b, pshape, buf)
+                E[b] = _cell_power(band, c, xp)
+                del band
+            del F, buf
+            ref = sum(E[b] for b in level)
         # each sub-window's noise level: its power above the axes' Nyquist frequency, relative to the window's
-        ref = sum(E[b] for b in ([b for b in range(nb) if edges[b] >= LEVEL_BAND] or [nb - 1]))
         refsub = box(ref, q)
         refsub = xp.maximum(refsub, 1e-12 * float(xp.maximum(refsub.max(), 1e-30)))
         refwin = box(ref, q * n_side)
         del ref
-        # each band's noise map written over its band power once that is read (with keep_totals False the
-        # total powers are kept only as the sum share() needs)
-        Pn = E
-        Pt = xp.empty((nb,) + cells, dtype=xp.float32) if keep_totals else None
-        wt = self._share_weights()
-        self._ptw = None if keep_totals else xp.zeros(cells, dtype=xp.float32)
-        for b in range(nb):
-            e = E[b]
+
+        def noise(e, b):
+            """Band *b*'s noise map and total power from its power *e*."""
             mn = _tile_min(box(e, q) / refsub, q, n_side, xp) * refwin
             mn = mn / _expected_min(n_side**3, L**3 * self.frac[b] / 2.0)
             tot = gw(e)
             floor = 1e-12 * float(xp.maximum(tot.max(), 1e-30)) if xp is np else 1e-12 * xp.maximum(tot.max(), 1e-30)
-            Pn[b] = xp.minimum(xp.exp(gw(xp.log(xp.maximum(mn, floor)))), tot)
-            if keep_totals:
-                Pt[b] = tot
-            else:
-                self._ptw += np.float32(wt[b]) * tot
-            del e, mn, tot
-        del E
+            return xp.minimum(xp.exp(gw(xp.log(xp.maximum(mn, floor)))), tot), tot
+
+        wt = self._share_weights()
+        self._ptw = None if keep_totals and not stream else xp.zeros(cells, dtype=xp.float32)
+        self._layer = self._sn = None
+        Pn = Pt = None
+        if stream:
+            Fw = xp.fft.rfftn(self._white())
+            layer = xp.zeros(pshape, dtype=xp.float32)
+            sn = xp.zeros(cells, dtype=xp.float32)
+            for b in range(nb):
+                e = held.pop(b) if b in held else _cell_power(_band_field(F, shell, b, pshape, buf), c, xp)
+                pn, tot = noise(e, b)
+                del e
+                w = np.float32(wt[b])
+                self._ptw += w * tot
+                sn += w * pn
+                del tot
+                fld = _band_field(Fw, shell, b, pshape, buf)
+                self.up.axpy(xp.sqrt(pn / max(self.frac[b], 1e-30)), fld, layer)
+                del fld, pn
+            del F, Fw, buf
+            self._layer, self._sn, shell = layer, sn, None
+        else:
+            # each band's noise map written over its band power once that is read (with keep_totals False the
+            # total powers are kept only as the sum share() needs)
+            Pn = E
+            Pt = xp.empty((nb,) + cells, dtype=xp.float32) if keep_totals else None
+            for b in range(nb):
+                pn, tot = noise(E[b], b)
+                Pn[b] = pn
+                if keep_totals:
+                    Pt[b] = tot
+                else:
+                    self._ptw += np.float32(wt[b]) * tot
+                del pn, tot
+            del E
         self.Pn, self.Pt, self.cells, self.shell, self.nb = Pn, Pt, cells, shell, nb
-        self.up = Upsampler(pshape, cells, c, xp)
 
-    def _share_weights(self):
-        """Per band, the weight of its power in the gradient power at :data:`SIGMA0` (:meth:`share`)."""
-        k = self.kmid
-        return ((2 * np.pi * k) ** 2 * np.exp(-((2 * np.pi * k * SIGMA0) ** 2))).astype(np.float32)
-
-    def layer(self):
-        """One draw of the tile's local noise (the tile's shape)."""
+    def _white(self):
+        """The white noise of the layer (the device's array module): given, or drawn now."""
         xp = self.xp
         if self.white is not None:
             white, self.white = self.white, None
@@ -506,9 +535,24 @@ class LocalNoise:
             white = np.random.default_rng(SEED).standard_normal(self.pshape, dtype=np.float32)
         else:
             white = white_noise(self.origin, self.pshape)
-        white = xp.asarray(white)
-        Fw = xp.fft.rfftn(white)
-        del white
+        return xp.asarray(white)
+
+    def _share_weights(self):
+        """Per band, the weight of its power in the gradient power at :data:`SIGMA0` (:meth:`share`)."""
+        k = self.kmid
+        return ((2 * np.pi * k) ** 2 * np.exp(-((2 * np.pi * k * SIGMA0) ** 2))).astype(np.float32)
+
+    def layer(self):
+        """One draw of the tile's local noise (the tile's shape). With *stream* the one made with the maps
+        (given once)."""
+        xp = self.xp
+        crop = tuple(slice(0, n) for n in self.shape)
+        if self._layer is not None:
+            layer, self._layer = self._layer, None
+            return layer[crop]
+        if self.Pn is None:
+            raise RuntimeError("the streamed layer was taken already")
+        Fw = xp.fft.rfftn(self._white())
         layer = xp.zeros(self.pshape, dtype=xp.float32)
         buf = None if xp is np else xp.empty_like(Fw)
         for b in range(self.nb):
@@ -516,14 +560,17 @@ class LocalNoise:
             self.up.axpy(xp.sqrt(self.Pn[b] / max(self.frac[b], 1e-30)), fld, layer)
             del fld
         del Fw, buf
-        return layer[tuple(slice(0, n) for n in self.shape)]
+        return layer[crop]
 
     def share(self):
         """The noise's share of the gradient power at :data:`SIGMA0`, at each voxel of the tile."""
         xp = self.xp
-        w = xp.asarray(self._share_weights())[:, None, None, None]
-        tw = (w * self.Pt).sum(0) if self.Pt is not None else self._ptw
-        s = (w * self.Pn).sum(0) / xp.maximum(tw, 1e-30)
+        if self._sn is not None:
+            s = self._sn / xp.maximum(self._ptw, 1e-30)
+        else:
+            w = xp.asarray(self._share_weights())[:, None, None, None]
+            tw = (w * self.Pt).sum(0) if self.Pt is not None else self._ptw
+            s = (w * self.Pn).sum(0) / xp.maximum(tw, 1e-30)
         return self.up(s)[tuple(slice(0, n) for n in self.shape)]
 
 
@@ -647,7 +694,7 @@ class KMaps:
         self.sw = W / 6.0 / c
         self._k, self._up = {}, {}
 
-    def _row(self, s):
+    def _row(self, s, last: bool = False):
         """K at derivative scale *s* for every grid rho (coarse cells).
 
         The gradients of the tile and of its noisy copy are computed once for all rhos; the rhos that
@@ -666,8 +713,10 @@ class KMaps:
         Gc = tuple(slice(max(0, g.start - rs), min(p, g.stop + rs)) for g, p in zip(G, self.pshape))
         sup = None if self.support is None else self.support[Gc]
         inG = tuple(slice(g.start - q.start, g.stop - q.start) for g, q in zip(G, Gc))
-        grads = [tuple(xp.ascontiguousarray(q[inG]) for q in _gradients(a[Gc], s, t, gf, xp, sup))
-                 for a in (self.img, self.noisy)]
+        grads = [tuple(xp.ascontiguousarray(q[inG]) for q in _gradients(self.img[Gc], s, t, gf, xp, sup))]
+        grads.append(tuple(xp.ascontiguousarray(q[inG]) for q in _gradients(self.noisy[Gc], s, t, gf, xp, sup)))
+        if last:
+            self.noisy = self.support = sup = None  # (*last*: no other scale is measured from them)
         pre = {}
         row = []
         for i, (r, d) in enumerate(zip(self.scales.rho_grid, steps)):
@@ -726,11 +775,12 @@ class KMaps:
                 setattr(self, n, a.get() if on_host else self.xp.asarray(a))
 
     def prepare(self, sigmas, release: bool = True):
-        """Measure ``K`` at each of *sigmas* now, then (*release*) drop the tile and its noisy copy."""
+        """Measure ``K`` at each of *sigmas* now, then (*release*) drop the tile and its noisy copy (the
+        noisy copy as soon as the last scale's gradients are taken)."""
         self.park(False)
-        for s in sigmas:
-            if s not in self._k:
-                self._k[s] = self._row(s)
+        todo = [s for s in dict.fromkeys(sigmas) if s not in self._k]
+        for i, s in enumerate(todo):
+            self._k[s] = self._row(s, last=release and i == len(todo) - 1)
         if release:
             self.img = self.noisy = self.valid = self.support = None
 
