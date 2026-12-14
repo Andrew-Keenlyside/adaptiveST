@@ -391,6 +391,50 @@ def _derivatives(v, s, truncate, gaussian_filter, smooth):
     return ([g0] if smooth else []) + [gz, gy, gx]
 
 
+def _ndc_gradients(mv, m, s, truncate, gaussian_filter, xp, scale=1.0):
+    """``(gz, gy, gx)`` of the normalised convolution ``G*(mv) / G*(m)`` at derivative scale *s*, times
+    *scale* (``mv`` the image times the support *m*): ``(G'*mv G*m - G*mv G'*m) / (G*m)^2``, zero where
+    ``G*m`` is at most 1e-3. With scipy's or cupyx's own filter the eight filtered arrays share their first
+    one-axis passes and each gradient is formed as soon as its two derivatives exist, so no more arrays are
+    held at once than with one call per filtered array: the same numbers."""
+    f1 = _filter1d_of(gaussian_filter)
+
+    def form(dv, dc, c, cv, inv2):
+        return ((dv * c - cv * dc) * inv2).astype(xp.float32)
+
+    def weights(c):
+        ok = c > 1e-3
+        inv2 = xp.where(ok, 1.0 / xp.where(ok, c, 1.0) ** 2, 0.0).astype(xp.float32)
+        return inv2 if scale == 1.0 else inv2 / np.float32(scale)
+
+    if f1 is None or int(float(truncate) * float(s) + 0.5) <= 0:
+        c, *dc = _derivatives(m, s, truncate, gaussian_filter, True)
+        cv, *dv = _derivatives(mv, s, truncate, gaussian_filter, True)
+        inv2 = weights(c)
+        return tuple(form(a, b, c, cv, inv2) for a, b in zip(dv, dc))
+    k = dict(mode="nearest", truncate=truncate)
+    Pm = f1(m, s, axis=0, **k)
+    Q = f1(Pm, s, axis=1, **k)
+    c, dcx = f1(Q, s, axis=2, **k), f1(Q, s, axis=2, order=1, **k)
+    Pv = f1(mv, s, axis=0, **k)
+    Q = f1(Pv, s, axis=1, **k)
+    cv, dvx = f1(Q, s, axis=2, **k), f1(Q, s, axis=2, order=1, **k)
+    del Q
+    inv2 = weights(c)
+    gx = form(dvx, dcx, c, cv, inv2)
+    del dvx, dcx
+    dcy = f1(f1(Pm, s, axis=1, order=1, **k), s, axis=2, **k)
+    del Pm
+    dvy = f1(f1(Pv, s, axis=1, order=1, **k), s, axis=2, **k)
+    del Pv
+    gy = form(dvy, dcy, c, cv, inv2)
+    del dvy, dcy
+    dcz = f1(f1(f1(m, s, axis=0, order=1, **k), s, axis=1, **k), s, axis=2, **k)
+    dvz = f1(f1(f1(mv, s, axis=0, order=1, **k), s, axis=1, **k), s, axis=2, **k)
+    gz = form(dvz, dcz, c, cv, inv2)
+    return gz, gy, gx
+
+
 def _gradients(vol, s, truncate, gaussian_filter, xp, support=None):
     """``(gz, gy, gx)`` at derivative scale *s*, float32.
 
@@ -404,15 +448,7 @@ def _gradients(vol, s, truncate, gaussian_filter, xp, support=None):
     if support is None:
         return tuple(_derivatives(v, s, truncate, gaussian_filter, False))
     m = xp.asarray(support, dtype=xp.float32)
-    c, *dc = _derivatives(m, s, truncate, gaussian_filter, True)
-    ok = c > 1e-3
-    inv2 = xp.where(ok, 1.0 / xp.where(ok, c, 1.0) ** 2, 0.0).astype(xp.float32)
-    del ok
-    cv, *dv = _derivatives(m * v, s, truncate, gaussian_filter, True)
-    out = []
-    for a, b in zip(dv, dc):
-        out.append(((a * c - cv * b) * inv2).astype(xp.float32))
-    return tuple(out)
+    return _ndc_gradients(m * v, m, s, truncate, gaussian_filter, xp)
 
 
 def _tensor(grads, r, truncate, gaussian_filter, xp, dtype, support=None):
@@ -539,6 +575,82 @@ def _scale_weights(rho, s, scales, xp, base=None):
     else:
         win = xp.sqrt(rho * rho + rho.dtype.type(lo * lo))
     return _log_weights(win, grid, xp)
+
+
+_GW = {}
+
+_GW_HEAD = """
+    T r = rho;
+    T win;
+    if (rule == 1) win = sqrt(r * r + lo2);
+    else if (rule == 2) win = (r > lo || r != r) ? r : lo;
+    else win = r;
+    T lx = log(win);
+    T a = lg[0], b = lg[m];
+    lx = lx < a ? a : (lx > b ? b : lx);
+"""
+_GW_LOOP = """
+    for (int j = 0; j < m; ++j) {
+        T lo_ = lg[j], hi = lg[j + 1];
+        bool inside = (lx >= lo_) && ((lx < hi) || ((j == m - 1) && (lx <= hi)));
+        if (inside) {
+            T t = (lx - lo_) / dl[j];
+            BODY
+            break;
+        }
+    }
+"""
+
+
+class _GridWeights:
+    """The weights over the rho grid of derivative scale *s*'s windows at each voxel (:func:`_scale_weights`),
+    one grid point at a time: :attr:`used` lists the grid points with any weight, :meth:`times` gives
+    ``(factor * w_k).astype(float32)``. On the GPU a kernel computes each from *rho* when asked, in *rho*'s
+    dtype as :func:`_scale_weights` does (the same numbers), so no grid point's weights are held beyond their
+    use; on the CPU the weights of :func:`_scale_weights` are kept."""
+
+    def __init__(self, rho, s, scales, xp, base=None):
+        self.xp, self.rho = xp, rho
+        grid = scales.rho_grid
+        self.lg = np.log(np.asarray(grid, float))
+        if xp is np or len(grid) == 1 or not _LOG_WEIGHTS_FUSED or rho.dtype not in (np.float32, np.float64):
+            self.wr = _scale_weights(rho, s, scales, xp, base)
+            self.used = [k for k, w in self.wr.items() if bool(w.any())]
+            return
+        self.wr = None
+        lo = min(float(scales.scale_window) * float(s), max(grid))
+        if lo <= 0.0 or (scales.scale_window_rule == "larger" and lo <= min(grid)):
+            self.rule = 0
+        else:
+            self.rule = 2 if scales.scale_window_rule == "larger" else 1
+        dt = rho.dtype.type
+        self.lo, self.lo2 = dt(lo), dt(lo * lo)
+        m = len(grid) - 1
+        self.args = (xp.asarray(self.lg.astype(rho.dtype)),
+                     xp.asarray(np.asarray([float(self.lg[k + 1]) - float(self.lg[k]) for k in range(m)], rho.dtype)),
+                     np.int32(m), np.int32(self.rule), self.lo, self.lo2)
+        if "used" not in _GW:
+            ins = "T rho, raw T lg, raw T dl, int32 m, int32 rule, T lo, T lo2"
+            _GW["used"] = xp.ElementwiseKernel(
+                ins, "raw int32 used",
+                _GW_HEAD + _GW_LOOP.replace("BODY", "if ((T)1 - t != (T)0 && !used[j]) used[j] = 1; "
+                                                    "if (t != (T)0 && !used[j + 1]) used[j + 1] = 1;"),
+                "adaptivest_grid_used", options=("--fmad=false",))
+            _GW["times"] = xp.ElementwiseKernel(
+                ins + ", int32 want, T ss", "float32 out",
+                "T w = (T)0;\n" + _GW_HEAD + _GW_LOOP.replace(
+                    "BODY", "if (want == j) w = (T)1 - t; else if (want == j + 1) w = t;") + "out = (float)(ss * w);",
+                "adaptivest_grid_times", options=("--fmad=false",))
+        used = xp.zeros(m + 1, dtype=xp.int32)
+        self.rho = xp.ascontiguousarray(rho)
+        _GW["used"](self.rho, *self.args, used)
+        u = used.get()
+        self.used = [k for k in range(m + 1) if u[k]]
+
+    def times(self, k, factor):
+        if self.wr is not None:
+            return (factor * self.wr[k]).astype(self.xp.float32)
+        return _GW["times"](self.rho, *self.args, np.int32(k), self.rho.dtype.type(factor))
 
 
 def scale_window_at(rho, sigma, scales: "AdaptiveScales"):
@@ -1553,12 +1665,7 @@ def _lattice_gradients(mv, m, s, d, truncate, gaussian_filter, xp):
     sl = math.sqrt(s * s - (d / 2.0) ** 2) / d
     if m is None:
         return tuple((a / d).astype(xp.float32) for a in _derivatives(mv, sl, truncate, gaussian_filter, False))
-    c, *dc = _derivatives(m, sl, truncate, gaussian_filter, True)
-    ok = c > 1e-3
-    inv2 = xp.where(ok, 1.0 / xp.where(ok, c, 1.0) ** 2, 0.0).astype(xp.float32) / np.float32(d)
-    del ok
-    cv, *dv = _derivatives(mv, sl, truncate, gaussian_filter, True)
-    return tuple(((a * c - cv * b) * inv2).astype(xp.float32) for a, b in zip(dv, dc))
+    return _ndc_gradients(mv, m, sl, truncate, gaussian_filter, xp, scale=float(d))
 
 
 class _BlendLevel:
@@ -1575,7 +1682,7 @@ class _BlendLevel:
             ix = np.clip(a + d * np.arange(n) - i.start, 0, (i.stop - i.start) - 1)
             r = xp.take(r, xp.asarray(ix), axis=ax)
         self.rho = r
-        self.wr0 = _log_weights(r, scales.rho_grid, xp)
+        self.wr0 = _log_weights(r, scales.rho_grid, xp) if xp is np else None
         self.acc = xp.zeros((6,) + self.n, dtype=xp.float32)
         self.tot = xp.zeros(self.n, dtype=xp.float32)
         self.R = xp.zeros(self.n, dtype=xp.float32) if want_sigma else None
@@ -1585,16 +1692,16 @@ class _BlendLevel:
 
     def weights(self, s, scales):
         if self._w[0] != s:
-            self._w = (s, _scale_weights(self.rho, s, scales, self.xp, self.wr0))
+            self._w = (s, _GridWeights(self.rho, s, scales, self.xp, self.wr0))
         return self._w[1]
 
     def add(self, S, start, s, k, scales):
         """Adds window *k*'s tensors of scale *s*, ``S`` (6, ...) on this lattice from the block position
         *start* (a node), over this level's nodes."""
-        xp, d = self.xp, self.d
+        d = self.d
         off = tuple((a - b) // d for a, b in zip(self.a0, start))
         S = S[(slice(None),) + tuple(slice(o, o + n) for o, n in zip(off, self.n))]
-        w = ((s * s) * self.weights(s, scales)[k]).astype(xp.float32)
+        w = self.weights(s, scales).times(k, s * s)
         self.acc += w[None] * S
         tr = w * (S[0] + S[1] + S[2])
         self.tot += tr
@@ -1700,7 +1807,7 @@ def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, 
     if sigma is not None:
         ok = ok & xp.isfinite(_at_least_f32(xp.asarray(sigma), xp))
     rho = xp.where(ok, rho, xp.nan)
-    wr0 = _log_weights(rho, scales.rho_grid, xp)
+    wr0 = _log_weights(rho, scales.rho_grid, xp) if xp is np else None
     core = tuple(s.stop - s.start for s in inner)
     acc = xp.zeros((6,) + core, dtype=xp.float32)
     tot = xp.zeros(core, dtype=xp.float32)
@@ -1717,8 +1824,8 @@ def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, 
     if bool(ok.any()):
         for s in scales.sigma_grid:
             # This scale's own window: rho(x), or with scale_window the window scale_window_rule builds.
-            wr = _scale_weights(rho, s, scales, xp, wr0)
-            pairs = [(k, w) for k, w in wr.items() if bool(w.any())]
+            gw = _GridWeights(rho, s, scales, xp, wr0)
+            pairs = [(k, None) for k in gw.used]
             if not pairs:
                 continue
             ds = _grad_step(s, scales.gradient_stride)
@@ -1742,7 +1849,7 @@ def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, 
             grads = _gradients(block[crop], s, t, gaussian_filter, xp, sup)
             lat = {}
             R = xp.zeros(core, dtype=xp.float32) if want else None
-            for k, wrk in pairs:
+            for k, _ in pairs:
                 d = step[k]
                 if d > 1:
                     r = scales.rho_grid[k]
@@ -1785,7 +1892,7 @@ def _integrated_blend(block, sigma, rho, scales, gaussian_filter, tensor_dtype, 
                     xp.float32,
                     None if support is None else support[need],
                 )[(slice(None), *_within(inner, need))]
-                w = ((s * s) * wrk).astype(xp.float32)
+                w = gw.times(k, s * s)
                 acc += w[None] * S
                 tr = w * (S[0] + S[1] + S[2])
                 tot += tr
