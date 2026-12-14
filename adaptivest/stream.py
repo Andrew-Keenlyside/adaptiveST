@@ -15,6 +15,7 @@ outside ``mask``. The same arrays as FibreGraph's maps stage writes.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
@@ -23,14 +24,18 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 from .adaptive import AdaptiveScales, _read_padded, adaptive_tensor_block, eigen_gpu
-from .local_noise import padded_shape, white_noise
+from .local_noise import cell, padded_shape, white_noise
 from .tensor import backend, eigen
 
-__all__ = ["stream_maps", "BYTES_PER_PADDED_VOXEL"]
+__all__ = ["stream_maps", "fft_side", "BYTES_PER_PADDED_VOXEL"]
 
 #: GPU memory per voxel of a padded box that the box size is planned with (one pass, sigma from the
-#: blend; measured peaks were below this on 456^3 and 584^3 tiles).
-BYTES_PER_PADDED_VOXEL = 120
+#: blend), with the stream-ordered allocator (cudaMallocAsync) :func:`stream_maps` uses: the most it held
+#: on 496^3 and 512^3 tiles was 54 B (stride 4, blend_stride 2, gradient_stride 4) and 68 B (strides 1).
+BYTES_PER_PADDED_VOXEL = 80
+#: The same with cupy's default memory pool (where the stream-ordered allocator is not supported), which
+#: holds more for the same arrays (78 B measured with the strides above).
+BYTES_PER_PADDED_VOXEL_DEFAULT_POOL = 120
 #: The share of the free GPU memory a box is planned to use.
 MEMORY_SHARE = 0.85
 
@@ -57,11 +62,51 @@ def _boxes(shape, box):
     return out
 
 
-def _auto_box(scales, chunk, free_bytes):
+def _auto_box(scales, chunk, free_bytes, per_voxel=BYTES_PER_PADDED_VOXEL):
     """The largest box (a multiple of *chunk*) whose padded tile fits in *free_bytes*."""
     H = scales.halo()
-    side = int((MEMORY_SHARE * free_bytes / BYTES_PER_PADDED_VOXEL) ** (1.0 / 3.0))
+    side = int((MEMORY_SHARE * free_bytes / per_voxel) ** (1.0 / 3.0))
     return max(chunk, (side - 2 * H) // chunk * chunk)
+
+
+def _smooth7(n: int) -> bool:
+    for p in (2, 3, 5, 7):
+        while n % p == 0:
+            n //= p
+    return n == 1
+
+
+def fft_side(n: int, step: int = 2) -> int:
+    """The smallest multiple of *step* at least *n* with no prime factor above 7: the sides the noise
+    stage's FFTs are fast on (a side with a large prime factor, e.g. 584 = 8 x 73, took up to 1.7x as long
+    per transform as the next 7-smooth side)."""
+    m = -(-int(n) // step) * step
+    while not _smooth7(m):
+        m += step
+    return m
+
+
+@contextlib.contextmanager
+def _stream_ordered_allocator(xp, use: bool):
+    """cupy allocates with cudaMallocAsync in this thread while open (when *use* and the device supports
+    it): it holds far less beyond the live arrays than cupy's default pool. Yields whether it is used."""
+    ok = False
+    if use and xp is not np:
+        try:
+            dev = xp.cuda.Device().id
+            ok = bool(xp.cuda.runtime.deviceGetAttribute(xp.cuda.runtime.cudaDevAttrMemoryPoolsSupported, dev))
+        except Exception:  # noqa: BLE001 - an older driver or runtime: the default pool
+            ok = False
+    if not ok:
+        yield False
+        return
+    pool = xp.cuda.MemoryAsyncPool()
+    with xp.cuda.using_allocator(pool.malloc):
+        try:
+            yield True
+        finally:
+            xp.cuda.Device().synchronize()
+            pool.free_all_blocks()
 
 
 def stream_maps(
@@ -76,6 +121,8 @@ def stream_maps(
     shrink: bool = True,
     resume: bool = True,
     log=print,
+    fft_sizes: bool = True,
+    async_alloc: bool = True,
 ):
     """Adaptive tensor maps of a large volume, box by box on one GPU, into a zarr group.
 
@@ -92,7 +139,8 @@ def stream_maps(
         any are skipped, and results are stored there only. None: everywhere.
     box : int or "auto"
         Box side (a multiple of *chunk*); "auto": the largest that fits the free GPU memory at
-        :data:`BYTES_PER_PADDED_VOXEL` per padded voxel.
+        :data:`BYTES_PER_PADDED_VOXEL` per padded voxel (:data:`BYTES_PER_PADDED_VOXEL_DEFAULT_POOL`
+        without the stream-ordered allocator).
     chunk : int
         Chunk side of the stored arrays.
     gpu : bool, optional
@@ -103,6 +151,12 @@ def stream_maps(
         Skip boxes a previous run finished (recorded in ``<out>.done.json``).
     log : callable or None
         Called with one line per box.
+    fft_sizes : bool
+        Grow each computed box (not what is stored) until its padded side is one the FFTs are fast on
+        (:func:`fft_side`): a few more voxels instead of up to 1.7x the noise stage's time.
+    async_alloc : bool
+        Allocate on the GPU with cudaMallocAsync while running (where supported): less memory held beyond
+        the live arrays, so larger boxes fit.
 
     Returns
     -------
@@ -110,18 +164,26 @@ def stream_maps(
         boxes, boxes computed, mask and usable voxels, the box side and halo, and seconds: total, on the
         GPU (tensor and eigen), waiting for reads, waiting for writes.
     """
-    import zarr
-
     scales = AdaptiveScales() if scales is None else scales
     xp, gf = backend(gpu)
     gpu = xp is not np
+    with _stream_ordered_allocator(xp, async_alloc) as stream_ordered:
+        return _stream_maps(image, out, scales, xp, gf, gpu, mask, box, chunk, shrink, resume, log, fft_sizes,
+                            stream_ordered)
+
+
+def _stream_maps(image, out, scales, xp, gf, gpu, mask, box, chunk, shrink, resume, log, fft_sizes, stream_ordered):
+    import zarr
+
     img = _level0(image)
     msk = None if mask is None else _level0(mask)
     shape = tuple(int(n) for n in img.shape)
     H = scales.halo()
+    c = cell(scales.noise_window)
     if box == "auto":
         free = xp.cuda.runtime.memGetInfo()[0] + xp.get_default_memory_pool().free_bytes() if gpu else 8 << 30
-        box = _auto_box(scales, chunk, free)
+        per = BYTES_PER_PADDED_VOXEL if stream_ordered else BYTES_PER_PADDED_VOXEL_DEFAULT_POOL
+        box = _auto_box(scales, chunk, free, per)
     box = int(box)
     if box % chunk:
         raise ValueError(f"box {box} is not a multiple of chunk {chunk}")
@@ -158,7 +220,10 @@ def stream_maps(
         return (origin, size, tissue) + padded(origin, size)
 
     def padded(origin, size):
-        """The padded image, its support, and the noise layer's white noise drawn ahead (host draw only)."""
+        """The padded image, its support, and the noise layer's white noise drawn ahead (host draw only), for
+        the box grown (with *fft_sizes*) to a padded side the FFTs are fast on."""
+        if fft_sizes:
+            size = tuple(fft_side(n + 2 * H, c) - 2 * H for n in size)
         pad = _read_padded(img, origin, size, H)
         sup = None if msk is None else (_read_padded(msk, origin, size, H) != 0).astype(np.float32)
         white = None
@@ -175,7 +240,11 @@ def stream_maps(
                                   margin=H, support=s_, origin=tuple(o - H for o in origin), white=white,
                                   core_only=True)
         del p, s_
-        maps = {k: got[k] for k in ("sigma", "rho", "noise")}
+        # the box as stored (it was computed grown to a fast FFT side)
+        keep = tuple(slice(0, n) for n in size)
+        if tuple(S.shape[1:]) != tuple(size):
+            S = xp.ascontiguousarray(S[(slice(None),) + keep])
+        maps = {k: got[k][keep] for k in ("sigma", "rho", "noise")}
         del got
         if gpu:
             E = eigen_gpu(S)
@@ -194,9 +263,12 @@ def stream_maps(
         res["eigenvalues"] = xp.where(usable[..., None], xp.moveaxis(ev, 0, -1), nan)
         host = {k: (v.get() if gpu else np.asarray(v)) for k, v in res.items()}
         del res, d, ev, maps, usable, t
+        _release()
+        return host
+
+    def _release():
         if gpu:
             xp.get_default_memory_pool().free_all_blocks()
-        return host
 
     def run_box(item):
         """compute(), retried as 8 half boxes on a device out-of-memory (with its arrays released first)."""
@@ -205,7 +277,7 @@ def stream_maps(
         except Exception as err:  # noqa: BLE001 - only a cupy out-of-memory is retried
             if not (gpu and type(err).__name__ == "OutOfMemoryError"):
                 raise
-        xp.get_default_memory_pool().free_all_blocks()
+        _release()
         origin, size, tissue = item[:3]
         del item
         h = [max(1, (n + 1) // 2) for n in size]
@@ -255,7 +327,9 @@ def stream_maps(
             n_tis, n_use, n_run = n_tis + tis, n_use + use, n_run + 1
             done[key] = [tis, use, round(dt, 2)]
             if log is not None:
-                log(f"box {i + 1}/{len(boxes)} at {key}: computed {tuple(item[1])} (+{H} halo) in {dt:.1f} s"
+                grown = tuple(int(n) - 2 * H for n in item[3].shape)
+                log(f"box {i + 1}/{len(boxes)} at {key}: computed {tuple(item[1])}"
+                    f"{'' if grown == tuple(item[1]) else f' as {grown}'} (+{H} halo) in {dt:.1f} s"
                     f"{'' if len(parts) == 1 else f' as {len(parts)} parts'}; mask voxels {tis:,}")
             if pending is not None and (n_run % 8 == 0):
                 pending.result()
@@ -268,4 +342,4 @@ def stream_maps(
     json.dump(done, open(done_path + ".tmp", "w"))
     os.replace(done_path + ".tmp", done_path)
     return dict(boxes=len(boxes), boxes_computed=n_run, mask_voxels=n_tis, usable_voxels=n_use, box=box, halo=H,
-                seconds={k: round(v, 1) for k, v in T.items()} | {"total": round(time.time() - t_start, 1)})
+                stream_ordered_allocator=stream_ordered, seconds={k: round(v, 1) for k, v in T.items()} | {"total": round(time.time() - t_start, 1)})

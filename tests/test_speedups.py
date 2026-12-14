@@ -109,8 +109,9 @@ def test_lattice_scales_close_to_full_resolution(gstride):
 
 
 def test_stream_maps_matches_the_whole_volume_function(tmp_path):
-    """stream_maps (CPU) without shrinking: the same maps and directions as adaptive_structure_tensor at the
-    same chunk; with shrinking it runs, and stores only the mask's voxels."""
+    """stream_maps (CPU) without shrinking or growing to FFT sides: the same maps and directions as
+    adaptive_structure_tensor at the same chunk; with both (the defaults) it runs, and stores only the mask's
+    voxels."""
     import zarr
 
     from adaptivest import adaptive_structure_tensor, eigen, stream_maps
@@ -122,7 +123,7 @@ def test_stream_maps_matches_the_whole_volume_function(tmp_path):
     S, maps = adaptive_structure_tensor(vol, sc, mask=mask, chunk=32, gpu=False, return_maps=True)
     E = eigen(S)
     rep = stream_maps(vol, str(tmp_path / "m.zarr"), sc, mask=mask, box=32, chunk=16, gpu=False, shrink=False,
-                      log=None)
+                      log=None, fft_sizes=False)
     assert rep["boxes_computed"] == 8 and rep["mask_voxels"] == int(mask.sum())
     g = zarr.open_group(str(tmp_path / "m.zarr"), mode="r")
     use = np.asarray(g["mask"][:])
@@ -377,3 +378,10 @@ def test_noise_one_band_at_a_time_is_the_kept_maps_route(gpu):
         assert bool((sa == sb).all())
     with pytest.raises(RuntimeError):
         one.layer()
+
+
+def test_fft_side_is_the_next_7_smooth_multiple():
+    from adaptivest.stream import fft_side
+
+    assert [fft_side(n) for n in (512, 584, 664, 600, 601)] == [512, 588, 672, 600, 630]
+    assert fft_side(97, 4) == 100 and fft_side(1, 2) == 2
